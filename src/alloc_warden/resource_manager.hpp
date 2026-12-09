@@ -68,6 +68,11 @@ class ResourceManager final {
     // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
     [[nodiscard]] AcquireResult acquire(const std::string& id);
     [[nodiscard]] bool unload(const std::string& id);
+    [[nodiscard]] std::optional<MemoryEstimate> memory_estimate(const std::string& id) const;
+    // Explicit, monotonic update. Only unloaded resources can change their estimate.
+    // Rejects unknown/busy resources and unrepresentable merged cold costs. Never changes
+    // active reservations or replenishes physical admission credit.
+    [[nodiscard]] bool raise_memory_estimate(const std::string& id, MemoryEstimate minimum);
     // Evicts idle entries; skips leased and transitioning resources.
     std::size_t trim_idle();
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;

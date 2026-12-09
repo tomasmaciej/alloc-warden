@@ -10,6 +10,7 @@ add_library(alloc_warden STATIC
     src/alloc_warden/task_scheduler.cpp
     src/alloc_warden/memory_probe.cpp
     src/alloc_warden/memory_pressure.cpp
+    src/alloc_warden/memory_calibration.cpp
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(alloc_warden PRIVATE src/alloc_warden/linux_memory_probe.cpp)
@@ -62,6 +63,15 @@ if(BUILD_TESTING)
             pressure_credit pressure_logical_budget pressure_trim pressure_inflight
             pressure_failed_factory pressure_sample_race pressure_parallel pressure_scheduler pressure_limits)
         add_test(NAME ${test_name} COMMAND alloc_warden_memory_pressure_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+    endforeach()
+    add_executable(alloc_warden_memory_calibration_tests tests/memory_calibration_tests.cpp)
+    target_link_libraries(alloc_warden_memory_calibration_tests PRIVATE AllocWarden::Runtime)
+    foreach(test_name IN ITEMS calibration_pss calibration_rss calibration_missing
+            calibration_chronology calibration_floors calibration_rounding calibration_overflow
+            calibration_manager calibration_transitions calibration_concurrent calibration_admission
+            calibration_scheduler)
+        add_test(NAME ${test_name} COMMAND alloc_warden_memory_calibration_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

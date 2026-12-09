@@ -174,6 +174,43 @@ bool ResourceManager::unload(const std::string& id) {
     return true;
 }
 
+std::optional<MemoryEstimate> ResourceManager::memory_estimate(const std::string& id) const {
+    std::lock_guard lock(*mutex_);
+    const auto it = slots_.find(id);
+    if (it == slots_.end()) {
+        return std::nullopt;
+    }
+    return it->second.spec.memory;
+}
+
+bool ResourceManager::raise_memory_estimate(const std::string& id, MemoryEstimate minimum) {
+    std::lock_guard lock(*mutex_);
+    const auto it = slots_.find(id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    auto& slot = it->second;
+    if (slot.loaded || slot.transition != ResourceState::Unloaded) {
+        return false;
+    }
+    auto& current = slot.spec.memory;
+    const MemoryEstimate merged{
+        std::max(current.resident, minimum.resident),
+        std::max(current.initialization_extra, minimum.initialization_extra),
+        std::max(current.working_extra, minimum.working_extra)};
+    if (std::max(merged.initialization_extra, merged.working_extra) >
+        std::numeric_limits<Bytes>::max() - merged.resident) {
+        return false;
+    }
+    if (merged.resident != current.resident ||
+        merged.initialization_extra != current.initialization_extra ||
+        merged.working_extra != current.working_extra) {
+        current = merged;
+        ++*admission_revision_;
+    }
+    return true;
+}
+
 std::size_t ResourceManager::trim_idle() {
     Lock lock(*mutex_);
     std::size_t count = 0;
