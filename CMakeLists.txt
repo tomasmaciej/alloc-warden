@@ -8,7 +8,12 @@ add_library(alloc_warden STATIC
     src/alloc_warden/memory_governor.cpp
     src/alloc_warden/resource_manager.cpp
     src/alloc_warden/task_scheduler.cpp
+    src/alloc_warden/memory_probe.cpp
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(alloc_warden PRIVATE src/alloc_warden/linux_memory_probe.cpp)
+    target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
+endif()
 add_library(AllocWarden::Runtime ALIAS alloc_warden)
 target_compile_features(alloc_warden PUBLIC cxx_std_20)
 target_include_directories(alloc_warden PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
@@ -50,6 +55,16 @@ if(BUILD_TESTING)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(alloc_warden_memory_probe_tests tests/memory_probe_tests.cpp)
+        target_link_libraries(alloc_warden_memory_probe_tests PRIVATE AllocWarden::Runtime)
+        foreach(test_name IN ITEMS memory_probe_basic memory_probe_detailed memory_probe_missing
+                memory_probe_malformed memory_probe_overflow memory_probe_partial
+                memory_probe_live memory_probe_budget_independence memory_probe_concurrent)
+            add_test(NAME ${test_name} COMMAND alloc_warden_memory_probe_tests ${test_name})
+            set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
+    endif()
 endif()
 
 # Explicit developer targets: normal builds never modify source files.
