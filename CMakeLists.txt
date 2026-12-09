@@ -7,6 +7,7 @@ find_package(Threads REQUIRED)
 add_library(alloc_warden STATIC
     src/alloc_warden/memory_governor.cpp
     src/alloc_warden/resource_manager.cpp
+    src/alloc_warden/task_scheduler.cpp
 )
 add_library(AllocWarden::Runtime ALIAS alloc_warden)
 target_compile_features(alloc_warden PUBLIC cxx_std_20)
@@ -37,6 +38,16 @@ if(BUILD_TESTING)
             loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+    endforeach()
+    add_executable(alloc_warden_scheduler_tests tests/task_scheduler_tests.cpp)
+    target_link_libraries(alloc_warden_scheduler_tests PRIVATE AllocWarden::Runtime)
+    foreach(test_name IN ITEMS scheduler_fifo_priority scheduler_pending_cancel scheduler_running_cancel
+            scheduler_loading_cancel scheduler_parallel scheduler_same_resource scheduler_queue_limit
+            scheduler_resource_errors scheduler_exception scheduler_shutdown scheduler_lifetime
+            scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
+            scheduler_parallel_budget scheduler_concurrent_submit)
+        add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
 endif()

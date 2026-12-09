@@ -1,0 +1,468 @@
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <iostream>
+#include <latch>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "alloc_warden/task_scheduler.hpp"
+
+namespace {
+using namespace alloc_warden;
+using namespace std::chrono_literals;
+
+#define CHECK(expr)                                           \
+    do {                                                      \
+        if (!(expr)) {                                        \
+            throw std::runtime_error("Check failed: " #expr); \
+        }                                                     \
+    } while (false)
+
+struct Gate {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool open = false;
+
+    void wait(std::stop_token token) {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, token, [&] { return open; });
+    }
+
+    void release() {
+        {
+            std::lock_guard lock(mutex);
+            open = true;
+        }
+        changed.notify_all();
+    }
+};
+
+std::shared_ptr<ResourceManager> manager_with_resources(
+    Bytes budget = 100, EvictionPolicy policy = EvictionPolicy::Manual) {
+    auto manager = std::make_shared<ResourceManager>(budget, policy);
+    for (const auto* id : {"a", "b", "c"}) {
+        CHECK(manager->register_resource(
+            {id, {10, 5, 5}, [] { return std::make_unique<Resource>(); }}));
+    }
+    return manager;
+}
+
+const ResourceTask noop = [](Resource&, std::stop_token) {};
+
+TaskResult result(const TaskScheduler::TaskHandle& handle) {
+    auto future = handle.result();
+    CHECK(future.wait_for(5s) == std::future_status::ready);
+    return future.get();
+}
+
+void completed(const TaskScheduler::TaskHandle& handle) {
+    CHECK(result(handle).status == TaskStatus::Completed);
+}
+
+void scheduler_fifo_priority() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(1);
+    std::vector<int> order;
+    TaskScheduler scheduler(manager);
+    auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto append = [&](int value, TaskPriority priority) {
+        return scheduler.submit(
+            "a", [&, value](Resource&, std::stop_token) { order.push_back(value); }, priority);
+    };
+    auto low = append(1, TaskPriority::Low);
+    auto high = append(2, TaskPriority::High);
+    auto normal = append(3, TaskPriority::Normal);
+    auto high2 = append(4, TaskPriority::High);
+    gate.release();
+    completed(blocker);
+    completed(low);
+    completed(high);
+    completed(normal);
+    completed(high2);
+    CHECK((order == std::vector<int>{2, 4, 3, 1}));
+    CHECK(manager->memory().reserved == 10);
+}
+
+void scheduler_pending_cancel() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(1);
+    std::atomic<int> calls{0};
+    TaskScheduler scheduler(manager, {1, 1});
+    auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto captured = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = captured;
+    auto pending = scheduler.submit("b", [&, captured](Resource&, std::stop_token) { ++calls; });
+    captured.reset();
+    CHECK(pending.cancel());
+    CHECK(!pending.cancel());
+    CHECK(result(pending).status == TaskStatus::Cancelled);
+    CHECK(weak.expired());
+    CHECK(manager->state("b") == ResourceState::Unloaded);
+    auto replacement = scheduler.submit("b", noop);
+    gate.release();
+    completed(blocker);
+    completed(replacement);
+    CHECK(calls == 0);
+}
+
+void scheduler_running_cancel() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    Gate finish;
+    std::latch entered(1), stopping(1);
+    TaskScheduler scheduler(manager);
+    auto task = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+        stopping.count_down();
+        // Test a provider that needs extra time to finish cancellation safely.
+        finish.wait({});
+    });
+    entered.wait();
+    const bool cancelled = task.cancel();
+    stopping.wait();
+    const auto memory = manager->memory();
+    const bool unloaded = manager->unload("a");
+    const bool still_running = task.result().wait_for(0s) != std::future_status::ready;
+    finish.release();
+    CHECK(cancelled && memory.reserved == 15 && !unloaded && still_running);
+    CHECK(result(task).status == TaskStatus::Cancelled);
+    CHECK(manager->memory().reserved == 10);
+    CHECK(manager->unload("a"));
+}
+
+void scheduler_loading_cancel() {
+    auto manager = std::make_shared<ResourceManager>(100);
+    std::latch entered(1), release(1);
+    std::atomic<int> calls{0};
+    CHECK(manager->register_resource({"slow", {30, 20, 10}, [&] {
+                                          entered.count_down();
+                                          release.wait();
+                                          return std::make_unique<Resource>();
+                                      }}));
+    TaskScheduler scheduler(manager);
+    auto task = scheduler.submit("slow", [&](Resource&, std::stop_token) { ++calls; });
+    entered.wait();
+    const bool cancelled = task.cancel();
+    const auto reserved = manager->memory().reserved;
+    const bool still_running = task.result().wait_for(0s) != std::future_status::ready;
+    release.count_down();
+    CHECK(cancelled && reserved == 50 && still_running);
+    CHECK(result(task).status == TaskStatus::Cancelled);
+    CHECK(calls == 0 && manager->memory().reserved == 30);
+}
+
+void scheduler_parallel() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(2);
+    std::atomic<int> active{0}, peak{0};
+    TaskScheduler scheduler(manager, {2, 8});
+    auto blocking = [&](Resource&, std::stop_token token) {
+        const auto count = ++active;
+        auto previous = peak.load();
+        while (previous < count && !peak.compare_exchange_weak(previous, count)) {
+        }
+        entered.count_down();
+        gate.wait(token);
+        --active;
+    };
+    auto a = scheduler.submit("a", blocking);
+    auto b = scheduler.submit("b", blocking);
+    entered.wait();
+    auto c = scheduler.submit("c", [&](Resource&, std::stop_token) { CHECK(active.load() < 2); });
+    CHECK(manager->memory().reserved == 30);
+    CHECK(c.result().wait_for(0s) != std::future_status::ready);
+    gate.release();
+    completed(a);
+    completed(b);
+    completed(c);
+    CHECK(peak == 2);
+}
+
+void scheduler_same_resource() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(1);
+    TaskScheduler scheduler(manager, {2, 8});
+    auto a = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto next_a = scheduler.submit("a", noop, TaskPriority::High);
+    auto b = scheduler.submit("b", noop, TaskPriority::Low);
+    completed(b);
+    CHECK(next_a.result().wait_for(0s) != std::future_status::ready);
+    gate.release();
+    completed(a);
+    completed(next_a);
+}
+
+void scheduler_queue_limit() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(1);
+    TaskScheduler scheduler(manager, {1, 1});
+    auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto queued = scheduler.submit("b", noop);
+    auto rejected = scheduler.submit("c", noop);
+    CHECK(result(rejected).status == TaskStatus::QueueFull);
+    CHECK(!rejected.cancel());
+    gate.release();
+    completed(blocker);
+    completed(queued);
+}
+
+void scheduler_resource_errors() {
+    auto manager = manager_with_resources(20);
+    CHECK(manager->register_resource(
+        {"huge", {100, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    CHECK(manager->register_resource({"bad", {1, 0, 0}, []() -> std::unique_ptr<Resource> {
+                                          throw std::runtime_error("load failed");
+                                      }}));
+    auto busy = manager->acquire("a");
+    CHECK(busy);
+    TaskScheduler scheduler(manager);
+    std::atomic<int> calls{0};
+    auto check_error = [&](const char* id, AcquireError error) {
+        auto handle = scheduler.submit(id, [&](Resource&, std::stop_token) { ++calls; });
+        const auto r = result(handle);
+        CHECK(r.status == TaskStatus::ResourceUnavailable && r.acquire_error == error);
+    };
+    check_error("unknown", AcquireError::UnknownResource);
+    check_error("a", AcquireError::Busy);
+    check_error("huge", AcquireError::BudgetExceeded);
+    check_error("bad", AcquireError::LoadFailed);
+    CHECK(calls == 0);
+    busy.lease.reset();
+    completed(scheduler.submit("a", noop));
+}
+
+void scheduler_exception() {
+    auto manager = manager_with_resources();
+    TaskScheduler scheduler(manager);
+    auto handle = scheduler.submit(
+        "a", [](Resource&, std::stop_token) { throw std::runtime_error("callback failed"); });
+    const auto failure = result(handle);
+    CHECK(failure.status == TaskStatus::Failed && failure.exception);
+    try {
+        std::rethrow_exception(failure.exception);
+    } catch (const std::runtime_error& error) {
+        CHECK(std::string(error.what()) == "callback failed");
+    }
+    CHECK(manager->memory().reserved == 10);
+    completed(scheduler.submit("a", noop));
+}
+
+void scheduler_shutdown() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(2);
+    TaskScheduler scheduler(manager, {2, 8});
+    auto blocking = [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    };
+    auto a = scheduler.submit("a", blocking);
+    auto b = scheduler.submit("b", blocking);
+    entered.wait();
+    auto c = scheduler.submit("c", noop);
+    scheduler.request_stop();
+    scheduler.request_stop();
+    CHECK(result(a).status == TaskStatus::Cancelled);
+    CHECK(result(b).status == TaskStatus::Cancelled);
+    CHECK(result(c).status == TaskStatus::Cancelled);
+    CHECK(result(scheduler.submit("c", noop)).status == TaskStatus::Stopped);
+    CHECK(manager->memory().reserved == 20);
+}
+
+void scheduler_lifetime() {
+    auto manager = manager_with_resources();
+    std::weak_ptr<ResourceManager> weak = manager;
+    Gate gate;
+    std::latch entered(1);
+    auto scheduler = std::make_unique<TaskScheduler>(manager);
+    manager.reset();
+    CHECK(!weak.expired());
+    auto handle = scheduler->submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto pending = scheduler->submit("b", noop);
+    scheduler.reset();
+    CHECK(weak.expired());
+    CHECK(result(handle).status == TaskStatus::Cancelled);
+    CHECK(result(pending).status == TaskStatus::Cancelled);
+    CHECK(!handle.cancel());
+}
+
+void scheduler_invalid() {
+    auto manager = manager_with_resources();
+    auto rejects = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        CHECK(false);
+    };
+    rejects([&] { TaskScheduler invalid(nullptr); });
+    rejects([&] { TaskScheduler invalid(manager, {0, 1}); });
+    rejects([&] { TaskScheduler invalid(manager, {1, 0}); });
+    TaskScheduler scheduler(manager);
+    rejects([&] { (void)scheduler.submit("", noop); });
+    rejects([&] { (void)scheduler.submit("a", {}); });
+    rejects([&] { (void)scheduler.submit("a", noop, static_cast<TaskPriority>(99)); });
+    completed(scheduler.submit("a", noop));
+}
+
+void scheduler_cancel_race() {
+    auto manager = manager_with_resources();
+    TaskScheduler scheduler(manager, {2, 8});
+    for (int i = 0; i < 250; ++i) {
+        auto task = scheduler.submit("a", noop);
+        const bool cancelled = task.cancel();
+        const auto r = result(task);
+        CHECK(r.status == (cancelled ? TaskStatus::Cancelled : TaskStatus::Completed));
+        CHECK(!task.cancel());
+    }
+    CHECK(manager->memory().reserved <= 10);
+}
+
+void scheduler_eviction() {
+    auto manager = manager_with_resources(15, EvictionPolicy::LeastRecentlyUsed);
+    TaskScheduler scheduler(manager);
+    completed(scheduler.submit("a", noop));
+    CHECK(manager->state("a") == ResourceState::Ready);
+    completed(scheduler.submit("b", noop));
+    CHECK(manager->state("a") == ResourceState::Unloaded);
+    CHECK(manager->state("b") == ResourceState::Ready);
+    CHECK(manager->memory().reserved == 10);
+}
+
+void scheduler_parallel_budget() {
+    auto manager = manager_with_resources(15, EvictionPolicy::LeastRecentlyUsed);
+    Gate gate;
+    std::latch entered(1);
+    std::atomic<int> calls{0};
+    TaskScheduler scheduler(manager, {2, 8});
+    auto a = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+    auto b = scheduler.submit("b", [&](Resource&, std::stop_token) { ++calls; });
+    const auto rejected = result(b);
+    CHECK(rejected.status == TaskStatus::ResourceUnavailable);
+    CHECK(rejected.acquire_error == AcquireError::BudgetExceeded);
+    CHECK(calls == 0 && manager->memory().reserved == 15);
+    CHECK(manager->state("a") == ResourceState::InUse);
+    CHECK(manager->state("b") == ResourceState::Unloaded);
+    gate.release();
+    completed(a);
+    completed(scheduler.submit("b", noop));
+    CHECK(manager->state("a") == ResourceState::Unloaded);
+}
+
+void scheduler_concurrent_submit() {
+    auto manager = manager_with_resources();
+    std::atomic<int> calls{0};
+    TaskScheduler scheduler(manager, {3, 256});
+    std::latch start(4);
+    std::vector<std::jthread> producers;
+    std::vector<std::vector<TaskScheduler::TaskHandle>> handles(4);
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        producers.emplace_back([&, i] {
+            start.arrive_and_wait();
+            for (int j = 0; j < 50; ++j) {
+                handles[i].push_back(
+                    scheduler.submit("a", [&](Resource&, std::stop_token) { ++calls; }));
+            }
+        });
+    }
+    producers.clear();
+    for (const auto& group : handles) {
+        for (const auto& handle : group) {
+            completed(handle);
+        }
+    }
+    CHECK(calls == 200 && manager->memory().reserved == 10);
+}
+
+void scheduler_stop_callback() {
+    auto manager = manager_with_resources();
+    Gate gate;
+    std::latch entered(1);
+    std::atomic<bool> submitted{false};
+    TaskScheduler scheduler(manager);
+    auto a = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        std::stop_callback callback(token, [&] {
+            // Reenter the scheduler to prove no scheduler mutex is held by cancel().
+            (void)scheduler.submit("b", noop);
+            submitted = true;
+            gate.release();
+        });
+        entered.count_down();
+        // The callback, not the stop-aware wait, releases this gate. This prevents
+        // unregistering the callback before request_stop has invoked it.
+        gate.wait({});
+    });
+    entered.wait();
+    CHECK(a.cancel());
+    CHECK(result(a).status == TaskStatus::Cancelled && submitted);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::map<std::string, void (*)()> tests{
+        {"scheduler_fifo_priority", scheduler_fifo_priority},
+        {"scheduler_pending_cancel", scheduler_pending_cancel},
+        {"scheduler_running_cancel", scheduler_running_cancel},
+        {"scheduler_loading_cancel", scheduler_loading_cancel},
+        {"scheduler_parallel", scheduler_parallel},
+        {"scheduler_same_resource", scheduler_same_resource},
+        {"scheduler_queue_limit", scheduler_queue_limit},
+        {"scheduler_resource_errors", scheduler_resource_errors},
+        {"scheduler_exception", scheduler_exception},
+        {"scheduler_shutdown", scheduler_shutdown},
+        {"scheduler_lifetime", scheduler_lifetime},
+        {"scheduler_invalid", scheduler_invalid},
+        {"scheduler_cancel_race", scheduler_cancel_race},
+        {"scheduler_eviction", scheduler_eviction},
+        {"scheduler_stop_callback", scheduler_stop_callback},
+        {"scheduler_parallel_budget", scheduler_parallel_budget},
+        {"scheduler_concurrent_submit", scheduler_concurrent_submit},
+    };
+    try {
+        if (argc != 2 || !tests.contains(argv[1])) {
+            return 2;
+        }
+        tests.at(argv[1])();
+        std::cout << "PASS " << argv[1] << '\n';
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

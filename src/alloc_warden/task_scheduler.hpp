@@ -1,0 +1,82 @@
+#pragma once
+
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "alloc_warden/resource_manager.hpp"
+
+namespace alloc_warden {
+
+enum class TaskPriority { Low, Normal, High };
+enum class TaskStatus { Completed, Cancelled, ResourceUnavailable, Failed, QueueFull, Stopped };
+
+struct TaskResult {
+    TaskStatus status;
+    AcquireError acquire_error = AcquireError::None;
+    std::exception_ptr exception;
+};
+
+struct SchedulerOptions {
+    std::size_t max_concurrent_tasks = 1;
+    std::size_t max_pending_tasks = 64;
+};
+
+// The borrowed resource is valid only for the synchronous callback. Do not retain it or
+// start unjoined work using it. Cancellation is cooperative; the lease is held until return.
+using ResourceTask = std::function<void(Resource&, std::stop_token)>;
+
+// Owns worker threads and shares ownership of the manager. Tasks for the same resource ID
+// are serialized within this scheduler. External manager calls may still cause Busy.
+// Higher priority eligible tasks run first; equal priority is FIFO at dispatch, not completion.
+// Do not block a worker waiting for another task on this scheduler or destroy it from a callback.
+// Destruction must not race with member calls and waits for running callbacks/factories to return.
+class TaskScheduler final {
+    struct Job;
+    struct State;
+
+   public:
+    class TaskHandle final {
+       public:
+        // Cancels queued work immediately or requests cooperative cancellation of running work.
+        // Stop callbacks may run synchronously. A successful request wins over completion if
+        // accepted before the result is committed. Never wait for this task from a stop callback.
+        [[nodiscard]] bool cancel() const;
+        [[nodiscard]] std::shared_future<TaskResult> result() const;
+
+       private:
+        friend class TaskScheduler;
+        TaskHandle(const std::shared_ptr<State>& state, const std::shared_ptr<Job>& job,
+                   std::shared_future<TaskResult> result);
+        std::weak_ptr<State> state_;
+        std::weak_ptr<Job> job_;
+        std::shared_future<TaskResult> result_;
+    };
+
+    explicit TaskScheduler(std::shared_ptr<ResourceManager> manager, SchedulerOptions options = {});
+    ~TaskScheduler();
+    TaskScheduler(const TaskScheduler&) = delete;
+    TaskScheduler& operator=(const TaskScheduler&) = delete;
+
+    // Invalid IDs (empty), callbacks and options are programmer errors (invalid_argument).
+    // QueueFull/Stopped are returned as ready results. The queue limit counts pending tasks only.
+    // Resource admission errors are reported without automatic retries or priority preemption.
+    [[nodiscard]] TaskHandle submit(std::string resource_id, ResourceTask task,
+                                    TaskPriority priority = TaskPriority::Normal);
+    // Stops admission, cancels pending tasks and requests cancellation of running tasks.
+    // Does not join workers; stop callbacks and queued capture destruction may run synchronously.
+    void request_stop();
+
+   private:
+    static void worker(const std::shared_ptr<State>& state);
+    std::shared_ptr<State> state_;
+    std::vector<std::jthread> workers_;
+};
+
+}  // namespace alloc_warden
