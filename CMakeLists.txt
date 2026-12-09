@@ -13,7 +13,8 @@ add_library(alloc_warden STATIC
     src/alloc_warden/memory_pressure.cpp
     src/alloc_warden/memory_calibration.cpp
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+    # Android shares the Linux procfs memory interfaces used by this backend.
     target_sources(alloc_warden PRIVATE src/alloc_warden/linux_memory_probe.cpp)
     target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
 endif()
@@ -108,6 +109,63 @@ if(BUILD_TESTING)
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
         endforeach()
     endif()
+
+    # The JNI bridge can be exercised on a desktop JVM without an Android device.
+    # Android builds compile the same source through bindings/android/CMakeLists.txt.
+    if(NOT ANDROID)
+        find_package(JNI QUIET)
+        find_package(Java QUIET COMPONENTS Runtime Development)
+        if(JNI_FOUND AND Java_FOUND)
+            add_library(alloc_warden_android_jni_host SHARED
+                bindings/android/native/alloc_warden_jni.cpp
+            )
+            target_include_directories(alloc_warden_android_jni_host PRIVATE ${JNI_INCLUDE_DIRS})
+            target_compile_features(alloc_warden_android_jni_host PRIVATE cxx_std_20)
+            target_link_libraries(alloc_warden_android_jni_host PRIVATE AllocWarden::Runtime)
+            if(MSVC)
+                target_compile_options(alloc_warden_android_jni_host PRIVATE /W4)
+            else()
+                target_compile_options(alloc_warden_android_jni_host PRIVATE -Wall -Wextra -Wpedantic)
+            endif()
+            set_target_properties(alloc_warden_android_jni_host PROPERTIES
+                OUTPUT_NAME alloc_warden_android
+                CXX_EXTENSIONS OFF
+                CXX_VISIBILITY_PRESET hidden
+                VISIBILITY_INLINES_HIDDEN ON
+            )
+
+            set(ALLOC_WARDEN_JNI_TEST_CLASSES "${CMAKE_CURRENT_BINARY_DIR}/android-jni-test-classes")
+            set(ALLOC_WARDEN_JNI_TEST_CLASS
+                "${ALLOC_WARDEN_JNI_TEST_CLASSES}/dev/allocwarden/NativeBridgeSmokeTest.class")
+            add_custom_command(
+                OUTPUT "${ALLOC_WARDEN_JNI_TEST_CLASS}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
+                COMMAND "${Java_JAVAC_EXECUTABLE}" -d "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
+                    "${PROJECT_SOURCE_DIR}/tests/android_jni/NativeBridge.java"
+                    "${PROJECT_SOURCE_DIR}/tests/android_jni/NativeBridgeSmokeTest.java"
+                DEPENDS
+                    tests/android_jni/NativeBridge.java
+                    tests/android_jni/NativeBridgeSmokeTest.java
+                VERBATIM
+                COMMENT "Compiling Android JNI smoke-test classes"
+            )
+            add_custom_target(alloc_warden_android_jni_java_tests ALL
+                DEPENDS "${ALLOC_WARDEN_JNI_TEST_CLASS}")
+            add_dependencies(alloc_warden_android_jni_java_tests alloc_warden_android_jni_host)
+            if(NOT ALLOC_WARDEN_ENABLE_SANITIZERS)
+                add_test(NAME android_jni_smoke
+                    COMMAND "${Java_JAVA_EXECUTABLE}"
+                        "-Djava.library.path=$<TARGET_FILE_DIR:alloc_warden_android_jni_host>"
+                        -cp "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
+                        dev.allocwarden.NativeBridgeSmokeTest)
+                set_tests_properties(android_jni_smoke PROPERTIES TIMEOUT 20)
+            else()
+                message(STATUS "Desktop JVM JNI smoke test is skipped with ASan/UBSan")
+            endif()
+        else()
+            message(STATUS "JNI/JDK not found; desktop JNI smoke test is disabled")
+        endif()
+    endif()
 endif()
 
 # Explicit developer targets: normal builds never modify source files.
@@ -117,7 +175,9 @@ if(PROJECT_IS_TOP_LEVEL)
         "${PROJECT_SOURCE_DIR}/src/*.hpp" "${PROJECT_SOURCE_DIR}/src/*.h"
         "${PROJECT_SOURCE_DIR}/src/*.cpp" "${PROJECT_SOURCE_DIR}/src/*.c"
         "${PROJECT_SOURCE_DIR}/tests/*.hpp" "${PROJECT_SOURCE_DIR}/tests/*.h"
-        "${PROJECT_SOURCE_DIR}/tests/*.cpp" "${PROJECT_SOURCE_DIR}/tests/*.c")
+        "${PROJECT_SOURCE_DIR}/tests/*.cpp" "${PROJECT_SOURCE_DIR}/tests/*.c"
+        "${PROJECT_SOURCE_DIR}/bindings/*.hpp" "${PROJECT_SOURCE_DIR}/bindings/*.h"
+        "${PROJECT_SOURCE_DIR}/bindings/*.cpp" "${PROJECT_SOURCE_DIR}/bindings/*.c")
     if(CLANG_FORMAT_EXECUTABLE)
         add_custom_target(format
             COMMAND "${CLANG_FORMAT_EXECUTABLE}" --style=file -i ${ALLOC_WARDEN_FORMAT_FILES}

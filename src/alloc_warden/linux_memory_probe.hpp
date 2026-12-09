@@ -6,7 +6,7 @@
 
 namespace alloc_warden {
 
-// Linux implementation. The proc root can be overridden for fixture-based tests.
+// Linux/Android procfs implementation. The proc root can be overridden for fixture-based tests.
 // Device values describe /proc/meminfo, not cgroup limits or per-process budgets.
 // VmSwap covers swapped private anonymous memory, not all shared swap.
 class LinuxMemoryProbe final : public MemoryProbe {
