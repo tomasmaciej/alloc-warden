@@ -12,6 +12,7 @@ struct ResourceManager::Entry {
     MemoryGovernor::Reservation resident;
     std::unique_ptr<Resource> resource;
     std::shared_ptr<std::mutex> mutex;
+    std::shared_ptr<std::uint64_t> admission_revision;
     bool leased = true;
     bool attached = true;
     std::chrono::steady_clock::time_point last_used{};
@@ -68,6 +69,10 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             return {AcquireError::BudgetExceeded, {}};
         }
         const Bytes required = resident_cost + transient_cost;
+        if (admission_remaining_ &&
+            (*admission_remaining_ == 0 || required > *admission_remaining_)) {
+            return {AcquireError::MemoryPressure, {}};
+        }
         if (required > governor_.snapshot().available) {
             if (policy_ != EvictionPolicy::LeastRecentlyUsed || !evict_for(required, slot, lock)) {
                 return {AcquireError::BudgetExceeded, {}};
@@ -75,6 +80,12 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             // Another caller may have changed the requested slot during eviction.
             continue;
         }
+        // Consume once, only after both admission checks pass. Even a failed factory may
+        // leave physical allocations behind, so the credit is not refunded until a new sample.
+        if (admission_remaining_) {
+            *admission_remaining_ -= required;
+        }
+        ++*admission_revision_;
         if (slot.loaded) {
             auto working = governor_.try_reserve(cost.working_extra);
             slot.loaded->leased = true;
@@ -91,13 +102,14 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             auto resource = slot.spec.factory();
             if (resource) {
                 entry = std::make_shared<Entry>(
-                    Entry{std::move(*resident), std::move(resource), mutex_});
+                    Entry{std::move(*resident), std::move(resource), mutex_, admission_revision_});
             }
         } catch (...) {
             // Factory failures (including allocation failures) are retriable.
         }
         lock.lock();
         slot.transition = ResourceState::Unloaded;
+        ++*admission_revision_;
         if (!entry) {
             return {AcquireError::LoadFailed, {}};
         }
@@ -109,12 +121,14 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
 
 void ResourceManager::evict(Slot& slot, Lock& lock) {
     slot.transition = ResourceState::Unloading;
+    ++*admission_revision_;
     auto entry = std::move(slot.loaded);
     entry->attached = false;
     lock.unlock();
     entry.reset();
     lock.lock();
     slot.transition = ResourceState::Unloaded;
+    ++*admission_revision_;
 }
 
 bool ResourceManager::evict_for(Bytes required, const Slot& requested, Lock& lock) {
@@ -195,6 +209,38 @@ bool ResourceManager::set_budget(Bytes budget) {
     return governor_.set_budget(budget);
 }
 
+AdmissionSnapshot ResourceManager::admission() const {
+    std::lock_guard lock(*mutex_);
+    return {admission_remaining_, *admission_revision_};
+}
+
+std::optional<AdmissionSnapshot> ResourceManager::update_admission_limit(
+    std::uint64_t expected_revision, std::optional<Bytes> headroom) {
+    std::lock_guard lock(*mutex_);
+    if (expected_revision != *admission_revision_) {
+        return std::nullopt;
+    }
+    if (headroom) {
+        // A sample may precede allocations by a loading factory or an active callback.
+        // Deduct their full potential remaining costs, even if some are already resident.
+        for (const auto& [id, slot] : slots_) {
+            const auto& cost = slot.spec.memory;
+            const auto deduct = [&headroom](Bytes bytes) {
+                *headroom -= std::min(*headroom, bytes);
+            };
+            if (slot.transition == ResourceState::Loading) {
+                deduct(cost.resident);
+                deduct(std::max(cost.initialization_extra, cost.working_extra));
+            } else if (slot.loaded && slot.loaded->leased) {
+                deduct(cost.working_extra);
+            }
+        }
+    }
+    admission_remaining_ = headroom;
+    ++*admission_revision_;
+    return AdmissionSnapshot{admission_remaining_, *admission_revision_};
+}
+
 ResourceManager::Lease::Lease(std::shared_ptr<Entry> entry,
                               MemoryGovernor::Reservation working) noexcept
     : working_(std::move(working)), entry_(std::move(entry)) {}
@@ -236,6 +282,7 @@ void ResourceManager::Lease::reset() noexcept {
             working_.reset();
             entry_->last_used = std::chrono::steady_clock::now();
             entry_->leased = false;
+            ++*entry_->admission_revision;
             // The manager still owns the entry, so this cannot invoke native destruction.
             entry_.reset();
             return;

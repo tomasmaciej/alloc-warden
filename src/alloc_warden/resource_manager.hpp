@@ -11,7 +11,13 @@
 
 namespace alloc_warden {
 
-enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed };
+enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed, MemoryPressure };
+
+// Separate from the logical budget. No limit is installed by default.
+struct AdmissionSnapshot {
+    std::optional<Bytes> remaining;
+    std::uint64_t revision;
+};
 enum class EvictionPolicy { Manual, LeastRecentlyUsed };
 
 // Operations are thread-safe while the manager is alive. Destruction requires that no manager
@@ -67,6 +73,13 @@ class ResourceManager final {
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;
     [[nodiscard]] MemorySnapshot memory() const;
     [[nodiscard]] bool set_budget(Bytes budget);
+    [[nodiscard]] AdmissionSnapshot admission() const;
+    // Compare-and-update: rejects a sample if a lifecycle or limit change intervened.
+    // Headroom is additional physical memory, before subtracting possible in-flight allocations.
+    // nullopt explicitly disables the gate. A zero limit blocks even zero-cost requests.
+    // Credits are not refunded on release, eviction or failure; refresh to replenish them.
+    [[nodiscard]] std::optional<AdmissionSnapshot> update_admission_limit(
+        std::uint64_t expected_revision, std::optional<Bytes> headroom);
 
    private:
     using Lock = std::unique_lock<std::mutex>;
@@ -79,6 +92,9 @@ class ResourceManager final {
     // Shared with leases so that their release is synchronized even after manager destruction.
     std::shared_ptr<std::mutex> mutex_ = std::make_shared<std::mutex>();
     std::map<std::string, Slot> slots_;
+    std::optional<Bytes> admission_remaining_;
+    // Shared with leases; protected by mutex_, even when released on another thread.
+    std::shared_ptr<std::uint64_t> admission_revision_ = std::make_shared<std::uint64_t>(0);
 };
 
 }  // namespace alloc_warden

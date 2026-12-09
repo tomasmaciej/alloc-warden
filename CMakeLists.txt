@@ -9,6 +9,7 @@ add_library(alloc_warden STATIC
     src/alloc_warden/resource_manager.cpp
     src/alloc_warden/task_scheduler.cpp
     src/alloc_warden/memory_probe.cpp
+    src/alloc_warden/memory_pressure.cpp
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(alloc_warden PRIVATE src/alloc_warden/linux_memory_probe.cpp)
@@ -53,6 +54,14 @@ if(BUILD_TESTING)
             scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
             scheduler_parallel_budget scheduler_concurrent_submit)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+    endforeach()
+    add_executable(alloc_warden_memory_pressure_tests tests/memory_pressure_tests.cpp)
+    target_link_libraries(alloc_warden_memory_pressure_tests PRIVATE AllocWarden::Runtime)
+    foreach(test_name IN ITEMS pressure_disabled pressure_classification pressure_unknown
+            pressure_credit pressure_logical_budget pressure_trim pressure_inflight
+            pressure_failed_factory pressure_sample_race pressure_parallel pressure_scheduler pressure_limits)
+        add_test(NAME ${test_name} COMMAND alloc_warden_memory_pressure_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
