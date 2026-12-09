@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -11,14 +12,17 @@
 namespace alloc_warden {
 
 enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed };
+enum class EvictionPolicy { Manual, LeastRecentlyUsed };
 
-// Stage 1: the manager and its leases are confined to one owner thread.
-// MemoryGovernor itself is thread-safe. No asynchronous work or callbacks may outlive a lease.
+// Operations are thread-safe while the manager is alive. Destruction requires that no manager
+// calls are in flight. A lease can outlive the manager and can be moved to another thread.
+// A single lease and the resource it borrows must not be used concurrently without synchronization.
 class ResourceManager final {
     struct Entry;
     struct Slot {
         ResourceSpec spec;
         std::shared_ptr<Entry> loaded;
+        ResourceState transition = ResourceState::Unloaded;
     };
 
    public:
@@ -49,24 +53,31 @@ class ResourceManager final {
         [[nodiscard]] explicit operator bool() const noexcept;
     };
 
-    explicit ResourceManager(Bytes budget);
+    explicit ResourceManager(Bytes budget, EvictionPolicy policy = EvictionPolicy::Manual);
     ~ResourceManager();
     ResourceManager(const ResourceManager&) = delete;
     ResourceManager& operator=(const ResourceManager&) = delete;
 
-    // Returns false for empty/duplicate IDs or an empty factory.
     [[nodiscard]] bool register_resource(ResourceSpec spec);
+    // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
     [[nodiscard]] AcquireResult acquire(const std::string& id);
-    // Returns false for unknown or currently leased resources.
     [[nodiscard]] bool unload(const std::string& id);
-    // Explicit eviction of all idle loaded resources. Returns number unloaded.
+    // Evicts idle entries; skips leased and transitioning resources.
     std::size_t trim_idle();
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;
     [[nodiscard]] MemorySnapshot memory() const;
     [[nodiscard]] bool set_budget(Bytes budget);
 
    private:
+    using Lock = std::unique_lock<std::mutex>;
+    // Requires the manager lock; releases it around native destruction and reacquires it.
+    void evict(Slot& slot, Lock& lock);
+    [[nodiscard]] bool evict_for(Bytes required, const Slot& requested, Lock& lock);
+
     MemoryGovernor governor_;
+    const EvictionPolicy policy_;
+    // Shared with leases so that their release is synchronized even after manager destruction.
+    std::shared_ptr<std::mutex> mutex_ = std::make_shared<std::mutex>();
     std::map<std::string, Slot> slots_;
 };
 

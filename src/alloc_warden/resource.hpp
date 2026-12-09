@@ -21,7 +21,9 @@ class Resource {
 };
 
 // A factory returns a fully initialized resource or throws. It must clean up on failure.
-// A factory must not re-enter the manager; it must not retain ownership of the resource.
+// Factories for different resources may run concurrently. Factories and destructors must not
+// re-enter the manager or retain ownership of the resource. Destruction may occur on any thread;
+// thread-affine providers must marshal their native operations to their own executor.
 using ResourceFactory = std::function<std::unique_ptr<Resource>()>;
 
 struct ResourceSpec {
@@ -30,6 +32,6 @@ struct ResourceSpec {
     ResourceFactory factory;
 };
 
-enum class ResourceState { Unloaded, Ready, InUse };
+enum class ResourceState { Unloaded, Ready, InUse, Loading, Unloading };
 
 }  // namespace alloc_warden

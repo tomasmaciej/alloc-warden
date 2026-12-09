@@ -1,21 +1,45 @@
 #include "alloc_warden/resource_manager.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <utility>
 
 namespace alloc_warden {
 
 struct ResourceManager::Entry {
-    // Reverse destruction order: destroy the resource before releasing resident accounting.
+    // Destroy the resource before releasing resident accounting.
     MemoryGovernor::Reservation resident;
     std::unique_ptr<Resource> resource;
+    std::shared_ptr<std::mutex> mutex;
+    bool leased = true;
+    bool attached = true;
+    std::chrono::steady_clock::time_point last_used{};
 };
 
-ResourceManager::ResourceManager(Bytes budget) : governor_(budget) {}
-ResourceManager::~ResourceManager() = default;
+ResourceManager::ResourceManager(Bytes budget, EvictionPolicy policy)
+    : governor_(budget), policy_(policy) {}
+
+ResourceManager::~ResourceManager() {
+    // Outstanding leases can survive the manager. Destroy idle resources outside the lock.
+    decltype(slots_) detached;
+    {
+        std::lock_guard lock(*mutex_);
+        for (auto& [id, slot] : slots_) {
+            if (slot.loaded) {
+                slot.loaded->attached = false;
+            }
+        }
+        detached.swap(slots_);
+    }
+}
 
 bool ResourceManager::register_resource(ResourceSpec spec) {
-    if (spec.id.empty() || !spec.factory || slots_.contains(spec.id)) {
+    if (spec.id.empty() || !spec.factory) {
+        return false;
+    }
+    std::lock_guard lock(*mutex_);
+    if (slots_.contains(spec.id)) {
         return false;
     }
     const auto id = spec.id;
@@ -24,61 +48,124 @@ bool ResourceManager::register_resource(ResourceSpec spec) {
 }
 
 ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
+    Lock lock(*mutex_);
     const auto it = slots_.find(id);
     if (it == slots_.end()) {
         return {AcquireError::UnknownResource, {}};
     }
+    // std::map references remain stable across insertions; no unregister operation exists.
     auto& slot = it->second;
-    if (slot.loaded && slot.loaded.use_count() > 1) {
-        return {AcquireError::Busy, {}};
-    }
     const auto& cost = slot.spec.memory;
-    if (slot.loaded) {
-        auto working = governor_.try_reserve(cost.working_extra);
-        if (!working) {
+    for (;;) {
+        if (slot.transition != ResourceState::Unloaded || (slot.loaded && slot.loaded->leased)) {
+            return {AcquireError::Busy, {}};
+        }
+        const Bytes transient_cost = slot.loaded
+                                         ? cost.working_extra
+                                         : std::max(cost.initialization_extra, cost.working_extra);
+        const Bytes resident_cost = slot.loaded ? 0 : cost.resident;
+        if (transient_cost > std::numeric_limits<Bytes>::max() - resident_cost) {
             return {AcquireError::BudgetExceeded, {}};
         }
-        return {AcquireError::None, Lease(slot.loaded, std::move(*working))};
-    }
+        const Bytes required = resident_cost + transient_cost;
+        if (required > governor_.snapshot().available) {
+            if (policy_ != EvictionPolicy::LeastRecentlyUsed || !evict_for(required, slot, lock)) {
+                return {AcquireError::BudgetExceeded, {}};
+            }
+            // Another caller may have changed the requested slot during eviction.
+            continue;
+        }
+        if (slot.loaded) {
+            auto working = governor_.try_reserve(cost.working_extra);
+            slot.loaded->leased = true;
+            return {AcquireError::None, Lease(slot.loaded, std::move(*working))};
+        }
 
-    // Loading and execution are sequential. Reserve their maximum before loading.
-    auto resident = governor_.try_reserve(cost.resident);
-    if (!resident) {
-        return {AcquireError::BudgetExceeded, {}};
-    }
-    auto transient = governor_.try_reserve(std::max(cost.initialization_extra, cost.working_extra));
-    if (!transient) {
-        return {AcquireError::BudgetExceeded, {}};
-    }
-    try {
-        auto resource = slot.spec.factory();
-        if (!resource) {
+        // All changes to the governor (including lease release) are serialized by this mutex.
+        auto resident = governor_.try_reserve(resident_cost);
+        auto transient = governor_.try_reserve(transient_cost);
+        slot.transition = ResourceState::Loading;
+        lock.unlock();
+        std::shared_ptr<Entry> entry;
+        try {
+            auto resource = slot.spec.factory();
+            if (resource) {
+                entry = std::make_shared<Entry>(
+                    Entry{std::move(*resident), std::move(resource), mutex_});
+            }
+        } catch (...) {
+            // Factory failures (including allocation failures) are retriable.
+        }
+        lock.lock();
+        slot.transition = ResourceState::Unloaded;
+        if (!entry) {
             return {AcquireError::LoadFailed, {}};
         }
-        slot.loaded = std::make_shared<Entry>(Entry{std::move(*resident), std::move(resource)});
-        // The resource is now ready; only working memory is needed until lease release.
+        slot.loaded = std::move(entry);
         (void)transient->shrink(cost.working_extra);
         return {AcquireError::None, Lease(slot.loaded, std::move(*transient))};
-    } catch (...) {
-        // RAII rolls back every reservation. Failed factories may be retried.
-        return {AcquireError::LoadFailed, {}};
     }
 }
 
-bool ResourceManager::unload(const std::string& id) {
-    const auto it = slots_.find(id);
-    if (it == slots_.end() || it->second.loaded.use_count() > 1) {
+void ResourceManager::evict(Slot& slot, Lock& lock) {
+    slot.transition = ResourceState::Unloading;
+    auto entry = std::move(slot.loaded);
+    entry->attached = false;
+    lock.unlock();
+    entry.reset();
+    lock.lock();
+    slot.transition = ResourceState::Unloaded;
+}
+
+bool ResourceManager::evict_for(Bytes required, const Slot& requested, Lock& lock) {
+    const auto snapshot = governor_.snapshot();
+    if (required > snapshot.budget) {
         return false;
     }
-    it->second.loaded.reset();
+    Bytes reclaimable = snapshot.available;
+    Slot* oldest = nullptr;
+    for (auto& [id, slot] : slots_) {
+        if (&slot == &requested || !slot.loaded || slot.loaded->leased ||
+            slot.transition != ResourceState::Unloaded) {
+            continue;
+        }
+        // Sum is bounded by the budget: every idle resident has a live reservation.
+        reclaimable += slot.loaded->resident.bytes();
+        if (slot.loaded->resident.bytes() != 0 &&
+            (!oldest || slot.loaded->last_used < oldest->loaded->last_used)) {
+            oldest = &slot;
+        }
+    }
+    // Avoid evicting useful models when even all idle residents cannot satisfy the request.
+    if (!oldest || reclaimable < required) {
+        return false;
+    }
+    evict(*oldest, lock);
+    return true;
+}
+
+bool ResourceManager::unload(const std::string& id) {
+    Lock lock(*mutex_);
+    const auto it = slots_.find(id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    auto& slot = it->second;
+    if (slot.transition != ResourceState::Unloaded || (slot.loaded && slot.loaded->leased)) {
+        return false;
+    }
+    if (slot.loaded) {
+        evict(slot, lock);
+    }
     return true;
 }
 
 std::size_t ResourceManager::trim_idle() {
+    Lock lock(*mutex_);
     std::size_t count = 0;
     for (auto& [id, slot] : slots_) {
-        if (slot.loaded && slot.loaded.use_count() == 1) {
-            slot.loaded.reset();
+        if (slot.loaded && !slot.loaded->leased && slot.transition == ResourceState::Unloaded) {
+            evict(slot, lock);
             ++count;
         }
     }
@@ -86,21 +173,25 @@ std::size_t ResourceManager::trim_idle() {
 }
 
 std::optional<ResourceState> ResourceManager::state(const std::string& id) const {
+    std::lock_guard lock(*mutex_);
     const auto it = slots_.find(id);
     if (it == slots_.end()) {
         return std::nullopt;
     }
-    if (!it->second.loaded) {
-        return ResourceState::Unloaded;
+    const auto& slot = it->second;
+    if (slot.transition != ResourceState::Unloaded || !slot.loaded) {
+        return slot.transition;
     }
-    return it->second.loaded.use_count() > 1 ? ResourceState::InUse : ResourceState::Ready;
+    return slot.loaded->leased ? ResourceState::InUse : ResourceState::Ready;
 }
 
 MemorySnapshot ResourceManager::memory() const {
+    std::lock_guard lock(*mutex_);
     return governor_.snapshot();
 }
 
 bool ResourceManager::set_budget(Bytes budget) {
+    std::lock_guard lock(*mutex_);
     return governor_.set_budget(budget);
 }
 
@@ -133,6 +224,24 @@ Resource* ResourceManager::Lease::get() const noexcept {
 }
 
 void ResourceManager::Lease::reset() noexcept {
+    if (!entry_) {
+        working_.reset();
+        return;
+    }
+    // Keep the lock object alive even if the manager has already been destroyed.
+    auto mutex = entry_->mutex;
+    {
+        std::lock_guard lock(*mutex);
+        if (entry_->attached) {
+            working_.reset();
+            entry_->last_used = std::chrono::steady_clock::now();
+            entry_->leased = false;
+            // The manager still owns the entry, so this cannot invoke native destruction.
+            entry_.reset();
+            return;
+        }
+    }
+    // A detached entry is no longer accessible from the manager. Destroy outside its lock.
     entry_.reset();
     working_.reset();
 }

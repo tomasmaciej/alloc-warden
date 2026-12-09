@@ -33,8 +33,11 @@ endif()
 if(BUILD_TESTING)
     add_executable(alloc_warden_tests tests/runtime_tests.cpp)
     target_link_libraries(alloc_warden_tests PRIVATE AllocWarden::Runtime)
-    foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim)
+    foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim
+            loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
+            cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
 endif()
 

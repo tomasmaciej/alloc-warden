@@ -1,5 +1,7 @@
 #include <atomic>
+#include <chrono>
 #include <iostream>
+#include <latch>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -218,6 +220,205 @@ void trim() {
     CHECK(manager.trim_idle() == 1 && manager.trim_idle() == 0);
     CHECK(manager.memory().reserved == 0);
 }
+// A blocked factory must not block unrelated manager operations or admit a duplicate load.
+void loading_transition() {
+    std::latch entered(1), resume(1);
+    std::atomic<int> loads{0};
+    int live = 0, other_loads = 0;
+    ResourceManager manager(100);
+    CHECK(manager.register_resource({"slow", {60, 20, 10}, [&] {
+                                         ++loads;
+                                         entered.count_down();
+                                         resume.wait();
+                                         return std::make_unique<Resource>();
+                                     }}));
+    CHECK(manager.register_resource(fake("other", {30, 0, 0}, live, other_loads)));
+    CHECK(manager.register_resource(
+        {"small", {10, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    ResourceManager::AcquireResult result{AcquireError::Busy, {}};
+    std::jthread worker([&] { result = manager.acquire("slow"); });
+    entered.wait();
+    const auto state = manager.state("slow");
+    const auto reserved = manager.memory().reserved;
+    const auto duplicate = manager.acquire("slow").error;
+    const auto denied = manager.acquire("other").error;
+    auto small = manager.acquire("small");
+    const bool small_ok = static_cast<bool>(small);
+    small.lease.reset();
+    const bool small_unloaded = manager.unload("small");
+    const auto unloaded = manager.unload("slow");
+    const auto trimmed = manager.trim_idle();
+    resume.count_down();
+    worker.join();
+    CHECK(state == ResourceState::Loading && reserved == 80);
+    CHECK(duplicate == AcquireError::Busy && denied == AcquireError::BudgetExceeded);
+    CHECK(!unloaded && trimmed == 0 && other_loads == 0 && small_ok && small_unloaded);
+    CHECK(result && loads == 1 && manager.memory().reserved == 70);
+    result.lease.reset();
+    CHECK(manager.state("slow") == ResourceState::Ready);
+}
+
+struct SlowDestructor final : Resource {
+    SlowDestructor(std::latch& entered, std::latch& resume) : entered(entered), resume(resume) {}
+    ~SlowDestructor() override {
+        entered.count_down();
+        resume.wait();
+    }
+    std::latch& entered;
+    std::latch& resume;
+};
+
+void unloading_transition() {
+    std::latch entered(1), resume(1);
+    int live = 0, loads = 0;
+    ResourceManager manager(100);
+    CHECK(manager.register_resource(
+        {"slow", {80, 0, 0}, [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
+    CHECK(manager.register_resource(fake("other", {30, 0, 0}, live, loads)));
+    auto initial = manager.acquire("slow");
+    CHECK(initial);
+    initial.lease.reset();
+    bool unloaded = false;
+    std::jthread worker([&] { unloaded = manager.unload("slow"); });
+    entered.wait();
+    const auto state = manager.state("slow");
+    const auto reserved = manager.memory().reserved;
+    const auto duplicate = manager.acquire("slow").error;
+    const auto denied = manager.acquire("other").error;
+    resume.count_down();
+    worker.join();
+    CHECK(state == ResourceState::Unloading && reserved == 80);
+    CHECK(duplicate == AcquireError::Busy && denied == AcquireError::BudgetExceeded);
+    CHECK(unloaded && manager.memory().reserved == 0 && loads == 0);
+    auto other = manager.acquire("other");
+    CHECK(other);
+}
+
+void lru_eviction() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    CHECK(manager.register_resource(fake("a", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("b", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("c", {45, 10, 5}, live, loads)));
+    CHECK(manager.acquire("a"));
+    CHECK(manager.acquire("b"));
+    // Touch a again so b is the oldest idle resource. Avoid timestamp ties.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(manager.acquire("a"));
+    auto c = manager.acquire("c");
+    CHECK(c && manager.state("b") == ResourceState::Unloaded);
+    CHECK(manager.state("a") == ResourceState::Ready);
+    CHECK(manager.memory().reserved == 80 && loads == 3 && live == 2);
+}
+
+void eviction_protection() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    CHECK(manager.register_resource(fake("active", {50, 0, 10}, live, loads)));
+    CHECK(manager.register_resource(fake("idle", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("too_big", {60, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("fits", {35, 0, 0}, live, loads)));
+    auto active = manager.acquire("active");
+    CHECK(active && manager.acquire("idle"));
+    CHECK(manager.acquire("too_big").error == AcquireError::BudgetExceeded);
+    CHECK(manager.state("idle") == ResourceState::Ready && loads == 2);
+    auto fits = manager.acquire("fits");
+    CHECK(fits && manager.state("idle") == ResourceState::Unloaded);
+    CHECK(manager.state("active") == ResourceState::InUse && manager.memory().reserved == 95);
+}
+
+void concurrent_acquire() {
+    ResourceManager manager(100);
+    std::atomic<int> loads{0}, successes{0};
+    CHECK(manager.register_resource({"a", {40, 20, 10}, [&] {
+                                         ++loads;
+                                         return std::make_unique<Resource>();
+                                     }}));
+    constexpr int threads = 16;
+    std::latch start(threads), finish(threads);
+    std::vector<std::jthread> workers;
+    for (int i = 0; i < threads; ++i) {
+        workers.emplace_back([&] {
+            start.arrive_and_wait();
+            auto result = manager.acquire("a");
+            if (result) {
+                ++successes;
+            }
+            finish.arrive_and_wait();
+        });
+    }
+    workers.clear();
+    CHECK(successes == 1 && loads == 1);
+    CHECK(manager.memory().reserved == 40 && manager.state("a") == ResourceState::Ready);
+}
+
+void cross_thread_lease() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100);
+    CHECK(manager.register_resource(fake("a", {40, 0, 20}, live, loads)));
+    auto a = manager.acquire("a");
+    CHECK(a);
+    std::jthread worker([lease = std::move(a.lease)]() mutable { lease.reset(); });
+    worker.join();
+    CHECK(manager.state("a") == ResourceState::Ready && manager.memory().reserved == 40);
+    auto again = manager.acquire("a");
+    CHECK(again && loads == 1);
+}
+
+void concurrent_lifetime() {
+    for (int i = 0; i < 100; ++i) {
+        int live = 0, loads = 0;
+        auto manager = std::make_unique<ResourceManager>(100);
+        CHECK(manager->register_resource(fake("a", {40, 0, 20}, live, loads)));
+        auto a = manager->acquire("a");
+        CHECK(a);
+        std::latch start(2);
+        std::jthread worker([&start, lease = std::move(a.lease)]() mutable {
+            start.arrive_and_wait();
+            lease.reset();
+        });
+        start.arrive_and_wait();
+        manager.reset();
+        worker.join();
+        CHECK(live == 0 && loads == 1);
+    }
+}
+
+void multi_eviction() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    CHECK(manager.register_resource(fake("a", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("b", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("c", {80, 10, 5}, live, loads)));
+    CHECK(manager.acquire("a") && manager.acquire("b"));
+    CHECK(manager.acquire("c"));
+    CHECK(manager.state("a") == ResourceState::Unloaded);
+    CHECK(manager.state("b") == ResourceState::Unloaded);
+    CHECK(manager.memory().reserved == 80 && live == 1);
+}
+
+void concurrent_budget() {
+    ResourceManager manager(100);
+    std::latch start(2), loaded(2);
+    std::atomic<int> successes{0};
+    CHECK(
+        manager.register_resource({"a", {60, 0, 20}, [] { return std::make_unique<Resource>(); }}));
+    CHECK(
+        manager.register_resource({"b", {60, 0, 20}, [] { return std::make_unique<Resource>(); }}));
+    auto run = [&](const char* id) {
+        start.arrive_and_wait();
+        auto result = manager.acquire(id);
+        if (result) {
+            ++successes;
+        }
+        loaded.arrive_and_wait();
+    };
+    std::jthread a(run, "a"), b(run, "b");
+    a.join();
+    b.join();
+    CHECK(successes == 1 && manager.memory().reserved == 60);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -230,7 +431,16 @@ int main(int argc, char** argv) {
                                                   {"busy", busy},
                                                   {"budget", budget},
                                                   {"failure", failure},
-                                                  {"trim", trim}};
+                                                  {"trim", trim},
+                                                  {"loading_transition", loading_transition},
+                                                  {"unloading_transition", unloading_transition},
+                                                  {"lru_eviction", lru_eviction},
+                                                  {"eviction_protection", eviction_protection},
+                                                  {"concurrent_acquire", concurrent_acquire},
+                                                  {"cross_thread_lease", cross_thread_lease},
+                                                  {"concurrent_lifetime", concurrent_lifetime},
+                                                  {"multi_eviction", multi_eviction},
+                                                  {"concurrent_budget", concurrent_budget}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;
