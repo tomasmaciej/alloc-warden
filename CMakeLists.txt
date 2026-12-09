@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(AllocWarden VERSION 0.1.0 LANGUAGES CXX)
+project(AllocWarden VERSION 0.1.0 LANGUAGES C CXX)
 
 option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
 
 find_package(Threads REQUIRED)
 add_library(alloc_warden STATIC
+    src/alloc_warden/alloc_warden.cpp
     src/alloc_warden/memory_governor.cpp
     src/alloc_warden/resource_manager.cpp
     src/alloc_warden/task_scheduler.cpp
@@ -39,6 +40,18 @@ if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
 endif()
 if(BUILD_TESTING)
+    add_executable(alloc_warden_c_api_tests tests/c_api_tests.c)
+    target_link_libraries(alloc_warden_c_api_tests PRIVATE AllocWarden::Runtime)
+    set_target_properties(alloc_warden_c_api_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    foreach(test_name IN ITEMS c_api_version c_api_invalid c_api_lifecycle c_api_budget c_api_lru
+            c_api_load_failure c_api_lease_lifetime c_api_descriptor_copy c_api_trim)
+        add_test(NAME ${test_name} COMMAND alloc_warden_c_api_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+    endforeach()
+    add_executable(alloc_warden_c_api_thread_tests tests/c_api_thread_tests.cpp)
+    target_link_libraries(alloc_warden_c_api_thread_tests PRIVATE AllocWarden::Runtime)
+    add_test(NAME c_api_threaded COMMAND alloc_warden_c_api_thread_tests)
+    set_tests_properties(c_api_threaded PROPERTIES TIMEOUT 20)
     add_executable(alloc_warden_tests tests/runtime_tests.cpp)
     target_link_libraries(alloc_warden_tests PRIVATE AllocWarden::Runtime)
     foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim
