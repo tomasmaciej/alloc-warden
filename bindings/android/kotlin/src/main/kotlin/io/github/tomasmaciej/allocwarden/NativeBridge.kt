@@ -1,0 +1,177 @@
+package io.github.tomasmaciej.allocwarden
+
+internal object NativeBridge {
+    init {
+        System.loadLibrary("alloc_warden_android")
+    }
+
+    @JvmStatic
+    external fun nativeAbiVersion(): Int
+
+    @JvmStatic
+    external fun nativeCreateManager(
+        budgetBytes: Long,
+        evictionPolicy: Int,
+        outHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyManager(managerHandle: Long)
+
+    @JvmStatic
+    external fun nativeCreateMemoryProbe(outHandle: LongArray): Int
+
+    @JvmStatic
+    external fun nativeDestroyMemoryProbe(probeHandle: Long)
+
+    @JvmStatic
+    external fun nativeSampleMemory(
+        probeHandle: Long,
+        detail: Int,
+        outObservation: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeRefreshPressure(
+        managerHandle: Long,
+        probeHandle: Long,
+        safetyReserve: Long,
+        lowHeadroom: Long,
+        maxSampleAgeMs: Int,
+        trimOnCritical: Boolean,
+        outResult: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetMemory(
+        managerHandle: Long,
+        outSnapshot: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeSetBudget(
+        managerHandle: Long,
+        budgetBytes: Long,
+    ): Int
+
+    @JvmStatic
+    external fun nativeTrimIdle(
+        managerHandle: Long,
+        outCount: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeRegisterResource(
+        managerHandle: Long,
+        id: String,
+        residentBytes: Long,
+        initializationExtraBytes: Long,
+        workingExtraBytes: Long,
+        lifecycleAdapter: Any,
+    ): Int
+
+    @JvmStatic
+    external fun nativeAcquireResource(
+        managerHandle: Long,
+        id: String,
+        outLeaseHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeLeaseGet(
+        leaseHandle: Long,
+        outResource: Array<Any?>,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyLease(leaseHandle: Long)
+
+    @JvmStatic
+    external fun nativeUnloadResource(
+        managerHandle: Long,
+        id: String,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetResourceState(
+        managerHandle: Long,
+        id: String,
+        outState: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetResourceEstimate(
+        managerHandle: Long,
+        id: String,
+        outEstimate: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeRaiseResourceEstimate(
+        managerHandle: Long,
+        id: String,
+        residentBytes: Long,
+        initializationExtraBytes: Long,
+        workingExtraBytes: Long,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetAdmission(
+        managerHandle: Long,
+        outSnapshot: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeUpdateAdmission(
+        managerHandle: Long,
+        expectedRevision: Long,
+        headroomBytes: Long,
+        hasHeadroom: Boolean,
+        outSnapshot: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeCreateScheduler(
+        managerHandle: Long,
+        maxConcurrentTasks: Int,
+        maxPendingTasks: Int,
+        outSchedulerHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyScheduler(schedulerHandle: Long)
+
+    @JvmStatic
+    external fun nativeSchedulerRequestStop(schedulerHandle: Long): Int
+
+    @JvmStatic
+    external fun nativeSchedulerSubmit(
+        schedulerHandle: Long,
+        id: String,
+        priority: Int,
+        taskCallback: Any,
+        outTaskHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyTask(taskHandle: Long)
+
+    @JvmStatic
+    external fun nativeTaskCancel(
+        taskHandle: Long,
+        outAccepted: BooleanArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeTaskWait(
+        taskHandle: Long,
+        timeoutMs: Long,
+        outResult: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeStopRequested(
+        stopTokenHandle: Long,
+        outRequested: BooleanArray,
+    ): Int
+}

@@ -136,7 +136,7 @@ if(BUILD_TESTING)
 
             set(ALLOC_WARDEN_JNI_TEST_CLASSES "${CMAKE_CURRENT_BINARY_DIR}/android-jni-test-classes")
             set(ALLOC_WARDEN_JNI_TEST_CLASS
-                "${ALLOC_WARDEN_JNI_TEST_CLASSES}/dev/allocwarden/NativeBridgeSmokeTest.class")
+                "${ALLOC_WARDEN_JNI_TEST_CLASSES}/io/github/tomasmaciej/allocwarden/NativeBridgeSmokeTest.class")
             add_custom_command(
                 OUTPUT "${ALLOC_WARDEN_JNI_TEST_CLASS}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
@@ -157,7 +157,7 @@ if(BUILD_TESTING)
                     COMMAND "${Java_JAVA_EXECUTABLE}"
                         "-Djava.library.path=$<TARGET_FILE_DIR:alloc_warden_android_jni_host>"
                         -cp "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
-                        dev.allocwarden.NativeBridgeSmokeTest)
+                        io.github.tomasmaciej.allocwarden.NativeBridgeSmokeTest)
                 set_tests_properties(android_jni_smoke PROPERTIES TIMEOUT 20)
             else()
                 message(STATUS "Desktop JVM JNI smoke test is skipped with ASan/UBSan")

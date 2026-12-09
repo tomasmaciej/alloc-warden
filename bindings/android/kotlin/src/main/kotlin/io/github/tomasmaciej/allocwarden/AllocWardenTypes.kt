@@ -1,0 +1,247 @@
+package io.github.tomasmaciej.allocwarden
+
+enum class AllocWardenStatus(val code: Int) {
+    OK(0),
+    INVALID_ARGUMENT(1),
+    UNKNOWN_RESOURCE(2),
+    BUSY(3),
+    BUDGET_EXCEEDED(4),
+    LOAD_FAILED(5),
+    MEMORY_PRESSURE(6),
+    ALREADY_REGISTERED(7),
+    OUT_OF_MEMORY(8),
+    INTERNAL_ERROR(9),
+    TIMEOUT(10),
+    UNSUPPORTED(11),
+    ESTIMATE_REJECTED(12);
+
+    companion object {
+        fun fromCode(code: Int): AllocWardenStatus =
+            entries.firstOrNull { it.code == code } ?: INTERNAL_ERROR
+    }
+}
+
+class AllocWardenException(
+    val status: AllocWardenStatus,
+    message: String = "AllocWarden operation failed with status ${status.name} (${status.code})",
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+internal fun checkStatus(statusCode: Int, operation: String) {
+    if (statusCode != AllocWardenStatus.OK.code) {
+        val status = AllocWardenStatus.fromCode(statusCode)
+        throw AllocWardenException(
+            status = status,
+            message = "$operation failed with ${status.name} ($statusCode)",
+        )
+    }
+}
+
+enum class EvictionPolicy(internal val nativeValue: Int) {
+    MANUAL(0),
+    LRU(1),
+}
+
+enum class ResourceState(internal val nativeValue: Int) {
+    UNLOADED(0),
+    READY(1),
+    IN_USE(2),
+    LOADING(3),
+    UNLOADING(4);
+
+    companion object {
+        internal fun fromNative(value: Int): ResourceState =
+            entries.firstOrNull { it.nativeValue == value }
+                ?: throw AllocWardenException(
+                    AllocWardenStatus.INTERNAL_ERROR,
+                    "Unexpected native resource state: $value",
+                )
+    }
+}
+
+enum class MemoryDetail(internal val nativeValue: Int) {
+    BASIC(0),
+    DETAILED(1);
+
+    companion object {
+        internal fun fromNative(value: Int): MemoryDetail =
+            entries.firstOrNull { it.nativeValue == value } ?: BASIC
+    }
+}
+
+enum class ResidentMemorySource(internal val nativeValue: Int) {
+    UNAVAILABLE(0),
+    PROCESS_STATUS(1),
+    SMAPS_ROLLUP(2);
+
+    companion object {
+        internal fun fromNative(value: Int): ResidentMemorySource =
+            entries.firstOrNull { it.nativeValue == value } ?: UNAVAILABLE
+    }
+}
+
+enum class MemoryPressure(internal val nativeValue: Int) {
+    UNKNOWN(0),
+    NORMAL(1),
+    LOW(2),
+    CRITICAL(3);
+
+    companion object {
+        internal fun fromNative(value: Int): MemoryPressure =
+            entries.firstOrNull { it.nativeValue == value } ?: UNKNOWN
+    }
+}
+
+enum class TaskPriority(internal val nativeValue: Int) {
+    LOW(0),
+    NORMAL(1),
+    HIGH(2),
+}
+
+enum class TaskStatus(internal val nativeValue: Int) {
+    COMPLETED(0),
+    CANCELLED(1),
+    RESOURCE_UNAVAILABLE(2),
+    FAILED(3),
+    QUEUE_FULL(4),
+    STOPPED(5);
+
+    companion object {
+        internal fun fromNative(value: Int): TaskStatus =
+            entries.firstOrNull { it.nativeValue == value }
+                ?: throw AllocWardenException(
+                    AllocWardenStatus.INTERNAL_ERROR,
+                    "Unexpected native task status: $value",
+                )
+    }
+}
+
+data class MemoryEstimate(
+    val residentBytes: Long,
+    val initializationExtraBytes: Long = 0L,
+    val workingExtraBytes: Long = 0L,
+) {
+    init {
+        require(residentBytes >= 0L) { "residentBytes must be non-negative" }
+        require(initializationExtraBytes >= 0L) { "initializationExtraBytes must be non-negative" }
+        require(workingExtraBytes >= 0L) { "workingExtraBytes must be non-negative" }
+    }
+}
+
+data class MemorySnapshot(
+    val budgetBytes: Long,
+    val reservedBytes: Long,
+    val availableBytes: Long,
+)
+
+data class AdmissionSnapshot(
+    val remainingBytes: Long?,
+    val revision: Long,
+)
+
+data class MemoryObservation(
+    val sampledAtNs: Long,
+    val residentBytes: Long?,
+    val proportionalBytes: Long?,
+    val peakResidentBytes: Long?,
+    val swapBytes: Long?,
+    val totalBytes: Long?,
+    val availableBytes: Long?,
+    val residentSource: ResidentMemorySource,
+    val detail: MemoryDetail,
+)
+
+data class PressureOptions(
+    val safetyReserveBytes: Long = 256L * 1024 * 1024,
+    val lowHeadroomBytes: Long = 128L * 1024 * 1024,
+    val maxSampleAgeMs: Int = 5_000,
+    val trimOnCritical: Boolean = true,
+) {
+    init {
+        require(safetyReserveBytes >= 0L) { "safetyReserveBytes must be non-negative" }
+        require(lowHeadroomBytes >= 0L) { "lowHeadroomBytes must be non-negative" }
+        require(maxSampleAgeMs > 0) { "maxSampleAgeMs must be positive" }
+    }
+}
+
+data class PressureResult(
+    val pressure: MemoryPressure,
+    val observedHeadroomBytes: Long,
+    val applied: Boolean,
+    val admission: AdmissionSnapshot?,
+    val evictedCount: Long,
+    val observation: MemoryObservation,
+)
+
+data class SchedulerOptions(
+    val maxConcurrentTasks: Int = 1,
+    val maxPendingTasks: Int = 64,
+) {
+    init {
+        require(maxConcurrentTasks > 0) { "maxConcurrentTasks must be positive" }
+        require(maxPendingTasks > 0) { "maxPendingTasks must be positive" }
+    }
+}
+
+sealed class TaskOutcome<out R> {
+    data class Completed<out R>(val value: R) : TaskOutcome<R>()
+    data object Cancelled : TaskOutcome<Nothing>()
+    data class ResourceUnavailable(val status: AllocWardenStatus) : TaskOutcome<Nothing>()
+    data class Failed(
+        val status: AllocWardenStatus,
+        val cause: Throwable? = null,
+    ) : TaskOutcome<Nothing>()
+    data object QueueFull : TaskOutcome<Nothing>()
+    data object Stopped : TaskOutcome<Nothing>()
+}
+
+internal object NativeDecoders {
+    const val OBSERVATION_FIELDS = 15
+    const val PRESSURE_RESULT_FIELDS = 22
+    const val MEMORY_SNAPSHOT_FIELDS = 3
+    const val MEMORY_ESTIMATE_FIELDS = 3
+    const val ADMISSION_SNAPSHOT_FIELDS = 3
+    const val TASK_RESULT_FIELDS = 3
+
+    private fun decodeOptional(value: Long, present: Long): Long? =
+        if (present != 0L) value else null
+
+    fun decodeObservation(raw: LongArray, offset: Int = 0): MemoryObservation =
+        MemoryObservation(
+            sampledAtNs = raw[offset + 0],
+            residentBytes = decodeOptional(raw[offset + 1], raw[offset + 2]),
+            proportionalBytes = decodeOptional(raw[offset + 3], raw[offset + 4]),
+            peakResidentBytes = decodeOptional(raw[offset + 5], raw[offset + 6]),
+            swapBytes = decodeOptional(raw[offset + 7], raw[offset + 8]),
+            totalBytes = decodeOptional(raw[offset + 9], raw[offset + 10]),
+            availableBytes = decodeOptional(raw[offset + 11], raw[offset + 12]),
+            residentSource = ResidentMemorySource.fromNative(raw[offset + 13].toInt()),
+            detail = MemoryDetail.fromNative(raw[offset + 14].toInt()),
+        )
+
+    fun decodeAdmission(raw: LongArray): AdmissionSnapshot =
+        AdmissionSnapshot(
+            remainingBytes = decodeOptional(raw[0], raw[1]),
+            revision = raw[2],
+        )
+
+    fun decodePressureResult(raw: LongArray): PressureResult {
+        val applied = raw[2] != 0L
+        val admission = if (applied) {
+            AdmissionSnapshot(
+                remainingBytes = decodeOptional(raw[3], raw[4]),
+                revision = raw[5],
+            )
+        } else {
+            null
+        }
+        return PressureResult(
+            pressure = MemoryPressure.fromNative(raw[0].toInt()),
+            observedHeadroomBytes = raw[1],
+            applied = applied,
+            admission = admission,
+            evictedCount = raw[6],
+            observation = decodeObservation(raw, offset = 7),
+        )
+    }
+}

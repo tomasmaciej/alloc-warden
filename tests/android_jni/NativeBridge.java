@@ -1,4 +1,4 @@
-package dev.allocwarden;
+package io.github.tomasmaciej.allocwarden;
 
 public final class NativeBridge {
     static {
@@ -31,4 +31,55 @@ public final class NativeBridge {
     public static native int nativeSetBudget(long managerHandle, long budgetBytes);
 
     public static native int nativeTrimIdle(long managerHandle, long[] outCount);
+
+    public static native int nativeRegisterResource(long managerHandle, String id,
+                                                     long residentBytes,
+                                                     long initializationExtraBytes,
+                                                     long workingExtraBytes,
+                                                     Object lifecycleAdapter);
+
+    public static native int nativeAcquireResource(long managerHandle, String id,
+                                                    long[] outLeaseHandle);
+
+    public static native int nativeLeaseGet(long leaseHandle, Object[] outResource);
+
+    public static native void nativeDestroyLease(long leaseHandle);
+
+    public static native int nativeUnloadResource(long managerHandle, String id);
+
+    public static native int nativeGetResourceState(long managerHandle, String id,
+                                                     int[] outState);
+
+    public static native int nativeGetResourceEstimate(long managerHandle, String id,
+                                                        long[] outEstimate);
+
+    public static native int nativeRaiseResourceEstimate(long managerHandle, String id,
+                                                          long residentBytes,
+                                                          long initializationExtraBytes,
+                                                          long workingExtraBytes);
+
+    public static native int nativeGetAdmission(long managerHandle, long[] outSnapshot);
+
+    public static native int nativeUpdateAdmission(long managerHandle, long expectedRevision,
+                                                    long headroomBytes, boolean hasHeadroom,
+                                                    long[] outSnapshot);
+
+    public static native int nativeCreateScheduler(long managerHandle, int maxConcurrentTasks,
+                                                    int maxPendingTasks,
+                                                    long[] outSchedulerHandle);
+
+    public static native void nativeDestroyScheduler(long schedulerHandle);
+
+    public static native int nativeSchedulerRequestStop(long schedulerHandle);
+
+    public static native int nativeSchedulerSubmit(long schedulerHandle, String id, int priority,
+                                                    Object taskCallback, long[] outTaskHandle);
+
+    public static native void nativeDestroyTask(long taskHandle);
+
+    public static native int nativeTaskCancel(long taskHandle, boolean[] outAccepted);
+
+    public static native int nativeTaskWait(long taskHandle, long timeoutMs, int[] outResult);
+
+    public static native int nativeStopRequested(long stopTokenHandle, boolean[] outRequested);
 }

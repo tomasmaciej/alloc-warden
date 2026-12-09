@@ -1,10 +1,23 @@
-package dev.allocwarden;
+package io.github.tomasmaciej.allocwarden;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class NativeBridgeSmokeTest {
     private static final int AW_OK = 0;
     private static final int AW_INVALID_ARGUMENT = 1;
+    private static final int AW_ALREADY_REGISTERED = 7;
     private static final int AW_EVICTION_LRU = 1;
+    private static final int AW_RESOURCE_UNLOADED = 0;
+    private static final int AW_RESOURCE_READY = 1;
+    private static final int AW_RESOURCE_IN_USE = 2;
     private static final int AW_MEMORY_DETAILED = 1;
+    private static final int AW_PRIORITY_NORMAL = 1;
+    private static final int AW_PRIORITY_HIGH = 2;
+    private static final int AW_TASK_COMPLETED = 0;
+    private static final int AW_TASK_CANCELLED = 1;
     private static final int OBSERVATION_FIELDS = 15;
     private static final int PRESSURE_RESULT_FIELDS = 22;
 
@@ -20,7 +33,71 @@ public final class NativeBridgeSmokeTest {
         require(status == AW_OK, operation + " failed with status " + status);
     }
 
-    public static void main(String[] args) {
+    private static final class TestLifecycleAdapter {
+        final AtomicInteger loads = new AtomicInteger();
+        final AtomicInteger destroys = new AtomicInteger();
+        final String payload;
+
+        TestLifecycleAdapter(String payload) {
+            this.payload = payload;
+        }
+
+        public Object load() {
+            loads.incrementAndGet();
+            return payload;
+        }
+
+        public void destroy(Object resource) {
+            require(payload.equals(resource), "unexpected resource passed to destroy");
+            destroys.incrementAndGet();
+        }
+    }
+
+    private static final class TestTaskCallback {
+        final String expectedPayload;
+        final AtomicBoolean ran = new AtomicBoolean(false);
+
+        TestTaskCallback(String expectedPayload) {
+            this.expectedPayload = expectedPayload;
+        }
+
+        public int execute(Object resource, long stopTokenHandle) {
+            require(expectedPayload.equals(resource), "unexpected resource in task callback");
+            boolean[] stopRequested = new boolean[1];
+            requireStatus(NativeBridge.nativeStopRequested(stopTokenHandle, stopRequested),
+                          "stop requested");
+            require(!stopRequested[0], "stop should not be requested for normal task");
+            ran.set(true);
+            return AW_OK;
+        }
+    }
+
+    private static final class CancellableTaskCallback {
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicBoolean observedStop = new AtomicBoolean(false);
+
+        public int execute(Object resource, long stopTokenHandle) {
+            started.countDown();
+            boolean[] stopRequested = new boolean[1];
+            for (int i = 0; i < 1000; ++i) {
+                requireStatus(NativeBridge.nativeStopRequested(stopTokenHandle, stopRequested),
+                              "poll stop requested");
+                if (stopRequested[0]) {
+                    observedStop.set(true);
+                    return AW_OK;
+                }
+                try {
+                    Thread.sleep(2);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return AW_OK;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
         require(NativeBridge.nativeAbiVersion() == 1, "unexpected ABI version");
 
         long[] managerHandle = new long[1];
@@ -78,10 +155,110 @@ public final class NativeBridgeSmokeTest {
         require(pressure[0] >= 0 && pressure[0] <= 3, "invalid pressure classification");
         require(pressure[2] == 1, "pressure result should report whether admission was applied");
 
+        // Reset admission gate so subsequent resource tests do not depend on host free RAM.
+        long[] admission = new long[3];
+        requireStatus(NativeBridge.nativeGetAdmission(managerHandle[0], admission),
+                      "get admission");
+        requireStatus(NativeBridge.nativeUpdateAdmission(
+                          managerHandle[0], admission[2], 0, false, admission),
+                      "disable admission gate");
+        require(admission[1] == 0, "admission gate should be disabled");
+
+        // Resource lifecycle over JNI
+        TestLifecycleAdapter adapter = new TestLifecycleAdapter("model-payload");
+        requireStatus(NativeBridge.nativeRegisterResource(
+                          managerHandle[0], "model-a", 1024L * 1024, 256L * 1024, 128L * 1024,
+                          adapter),
+                      "register resource");
+        require(NativeBridge.nativeRegisterResource(
+                        managerHandle[0], "model-a", 1024L * 1024, 0, 0, adapter)
+                        == AW_ALREADY_REGISTERED,
+                "duplicate registration must fail");
+
+        int[] state = new int[1];
+        requireStatus(NativeBridge.nativeGetResourceState(managerHandle[0], "model-a", state),
+                      "get resource state");
+        require(state[0] == AW_RESOURCE_UNLOADED, "newly registered resource must be unloaded");
+
+        long[] estimate = new long[3];
+        requireStatus(NativeBridge.nativeGetResourceEstimate(managerHandle[0], "model-a", estimate),
+                      "get resource estimate");
+        require(estimate[0] == 1024L * 1024 && estimate[1] == 256L * 1024
+                        && estimate[2] == 128L * 1024,
+                "unexpected resource estimate");
+
+        requireStatus(NativeBridge.nativeRaiseResourceEstimate(
+                          managerHandle[0], "model-a", 2L * 1024 * 1024, 256L * 1024, 128L * 1024),
+                      "raise resource estimate");
+        requireStatus(NativeBridge.nativeGetResourceEstimate(managerHandle[0], "model-a", estimate),
+                      "get raised estimate");
+        require(estimate[0] == 2L * 1024 * 1024, "raised estimate was not applied");
+
+        long[] leaseHandle = new long[1];
+        requireStatus(NativeBridge.nativeAcquireResource(managerHandle[0], "model-a", leaseHandle),
+                      "acquire resource");
+        require(leaseHandle[0] != 0, "lease handle is null");
+        require(adapter.loads.get() == 1, "resource should have been loaded once");
+
+        Object[] resourceOut = new Object[1];
+        requireStatus(NativeBridge.nativeLeaseGet(leaseHandle[0], resourceOut), "lease get");
+        require("model-payload".equals(resourceOut[0]), "unexpected leased resource object");
+
+        requireStatus(NativeBridge.nativeGetResourceState(managerHandle[0], "model-a", state),
+                      "get in-use state");
+        require(state[0] == AW_RESOURCE_IN_USE, "acquired resource must be in use");
+
+        NativeBridge.nativeDestroyLease(leaseHandle[0]);
+        requireStatus(NativeBridge.nativeGetResourceState(managerHandle[0], "model-a", state),
+                      "get ready state");
+        require(state[0] == AW_RESOURCE_READY, "released resource must remain ready");
+
+        // Scheduler & cancellation over JNI
+        long[] schedulerHandle = new long[1];
+        requireStatus(NativeBridge.nativeCreateScheduler(managerHandle[0], 2, 16, schedulerHandle),
+                      "create scheduler");
+        require(schedulerHandle[0] != 0, "scheduler handle is null");
+
+        TestTaskCallback taskCallback = new TestTaskCallback("model-payload");
+        long[] taskHandle = new long[1];
+        requireStatus(NativeBridge.nativeSchedulerSubmit(
+                          schedulerHandle[0], "model-a", AW_PRIORITY_HIGH, taskCallback,
+                          taskHandle),
+                      "submit task");
+        int[] taskResult = new int[3];
+        requireStatus(NativeBridge.nativeTaskWait(taskHandle[0], -1L, taskResult), "wait task");
+        require(taskResult[0] == AW_TASK_COMPLETED, "task must complete");
+        require(taskCallback.ran.get(), "task callback did not execute");
+        NativeBridge.nativeDestroyTask(taskHandle[0]);
+
+        CancellableTaskCallback cancellable = new CancellableTaskCallback();
+        long[] cancelTaskHandle = new long[1];
+        requireStatus(NativeBridge.nativeSchedulerSubmit(
+                          schedulerHandle[0], "model-a", AW_PRIORITY_NORMAL, cancellable,
+                          cancelTaskHandle),
+                      "submit cancellable task");
+        require(cancellable.started.await(5, TimeUnit.SECONDS), "cancellable task did not start");
+        boolean[] cancelAccepted = new boolean[1];
+        requireStatus(NativeBridge.nativeTaskCancel(cancelTaskHandle[0], cancelAccepted),
+                      "cancel running task");
+        require(cancelAccepted[0], "cancel request should be accepted");
+        requireStatus(NativeBridge.nativeTaskWait(cancelTaskHandle[0], -1L, taskResult),
+                      "wait cancelled task");
+        require(taskResult[0] == AW_TASK_CANCELLED, "task must report cancelled");
+        require(cancellable.observedStop.get(), "running task must observe stop token");
+        NativeBridge.nativeDestroyTask(cancelTaskHandle[0]);
+
+        requireStatus(NativeBridge.nativeUnloadResource(managerHandle[0], "model-a"),
+                      "unload resource");
+        require(adapter.destroys.get() == 1, "unloaded resource must be destroyed once");
+
         long[] evicted = new long[1];
         requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], evicted), "trim idle");
-        require(evicted[0] == 0, "empty manager must not evict resources");
+        require(evicted[0] == 0, "no idle resources should remain after unload");
 
+        requireStatus(NativeBridge.nativeSchedulerRequestStop(schedulerHandle[0]),
+                      "request scheduler stop");
+        NativeBridge.nativeDestroyScheduler(schedulerHandle[0]);
         NativeBridge.nativeDestroyMemoryProbe(probeHandle[0]);
         NativeBridge.nativeDestroyManager(managerHandle[0]);
         System.out.println("Android JNI smoke test passed");
