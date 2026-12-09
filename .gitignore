@@ -1,5 +1,17 @@
-/build/
+# CMake & C++
+build/
 /compile_commands.json
 /.cache/
+
+# Gradle / Kotlin / Android
+.gradle/
+.kotlin/
+.cxx/
+bindings/android/**/bin/
+local.properties
+
+# IDEs & OS
+.idea/
+*.iml
 *.swp
 .DS_Store
