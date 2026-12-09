@@ -104,7 +104,7 @@ class TaskSchedulerCoroutineTest {
                 val failed = assertIs<TaskOutcome.Failed>(outcome)
                 assertEquals(AllocWardenStatus.INTERNAL_ERROR, failed.status)
                 assertIs<IllegalArgumentException>(failed.cause)
-                assertEquals("bad prompt", failed.cause?.message)
+                assertEquals("bad prompt", failed.cause.message)
             }
         }
     }
