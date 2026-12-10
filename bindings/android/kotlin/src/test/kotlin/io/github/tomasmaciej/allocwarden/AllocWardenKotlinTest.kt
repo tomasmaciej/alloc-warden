@@ -273,4 +273,60 @@ class AllocWardenKotlinTest {
         threads.forEach { it.join(5_000) }
         assertTrue(manager.isClosed)
     }
+
+    @Test
+    fun allocWardenExceptionRejectsOkStatus() {
+        assertFailsWith<IllegalArgumentException> {
+            AllocWardenException(AllocWardenStatus.OK)
+        }
+    }
+
+    @Test
+    fun raiseEstimateEnforcesBusyAndMergedLongOverflowAndRejectsEmbeddedNul() {
+        AllocWarden.createManager(Long.MAX_VALUE).use { manager ->
+            val sixTenths = (Long.MAX_VALUE / 10L) * 6L
+            val fiveTenths = (Long.MAX_VALUE / 10L) * 5L
+            manager.register(
+                id = "large",
+                estimate = MemoryEstimate(residentBytes = sixTenths),
+                load = { DummyModel("large") },
+                destroy = {},
+            )
+
+            // Merged resident (0.6 MAX) + init_extra (0.5 MAX) exceeds Long.MAX_VALUE.
+            val overflowEx = assertFailsWith<AllocWardenException> {
+                manager.raiseEstimate(
+                    "large",
+                    MemoryEstimate(residentBytes = 0L, initializationExtraBytes = fiveTenths),
+                )
+            }
+            assertEquals(AllocWardenStatus.ESTIMATE_REJECTED, overflowEx.status)
+            assertEquals(sixTenths, manager.estimate("large").residentBytes)
+
+            // Busy resource returns BUSY (not ESTIMATE_REJECTED).
+            manager.register(
+                id = "small",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { DummyModel("small") },
+                destroy = {},
+            )
+            manager.useLease<DummyModel, Unit>("small") {
+                val busyEx = assertFailsWith<AllocWardenException> {
+                    manager.raiseEstimate("small", MemoryEstimate(residentBytes = 2048L))
+                }
+                assertEquals(AllocWardenStatus.BUSY, busyEx.status)
+            }
+
+            // Embedded NUL in JNI resource ID must be rejected as INVALID_ARGUMENT.
+            val nulEx = assertFailsWith<AllocWardenException> {
+                manager.register(
+                    id = "bad\u0000id",
+                    estimate = MemoryEstimate(residentBytes = 64L),
+                    load = { DummyModel("bad") },
+                    destroy = {},
+                )
+            }
+            assertEquals(AllocWardenStatus.INVALID_ARGUMENT, nulEx.status)
+        }
+    }
 }

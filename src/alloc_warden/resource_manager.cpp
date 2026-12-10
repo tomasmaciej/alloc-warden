@@ -1,6 +1,7 @@
 #include "alloc_warden/resource_manager.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -63,6 +64,8 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
     // std::map references remain stable across insertions; no unregister operation exists.
     auto& slot = it->second;
     const auto& cost = slot.spec.memory;
+    constexpr std::size_t kMaxEvictionRounds = 64;
+    std::size_t eviction_rounds = 0;
     for (;;) {
         if (slot.transition != ResourceState::Unloaded || (slot.loaded && slot.loaded->leased)) {
             return {AcquireError::Busy, {}};
@@ -80,20 +83,24 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             return {AcquireError::MemoryPressure, {}};
         }
         if (required > governor_.snapshot().available) {
-            if (policy_ != EvictionPolicy::LeastRecentlyUsed || !evict_for(required, slot, lock)) {
+            if (policy_ != EvictionPolicy::LeastRecentlyUsed ||
+                eviction_rounds >= kMaxEvictionRounds || !evict_for(required, slot, lock)) {
                 return {AcquireError::BudgetExceeded, {}};
             }
+            ++eviction_rounds;
             // Another caller may have changed the requested slot during eviction.
             continue;
         }
-        // Consume once, only after both admission checks pass. Even a failed factory may
-        // leave physical allocations behind, so the credit is not refunded until a new sample.
-        if (admission_remaining_) {
-            *admission_remaining_ -= required;
-        }
-        ++*admission_revision_;
         if (slot.loaded) {
             auto working = governor_.try_reserve(cost.working_extra);
+            if (!working) {
+                return {AcquireError::BudgetExceeded, {}};
+            }
+            // Consume once, only after both admission checks and reservation succeed.
+            if (admission_remaining_) {
+                *admission_remaining_ -= required;
+            }
+            ++*admission_revision_;
             slot.loaded->leased = true;
             return {AcquireError::None, Lease(slot.loaded, std::move(*working))};
         }
@@ -101,7 +108,16 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         // Reservations and lease releases acquire *mutex_; detached eviction releases run
         // outside *mutex_ under MemoryGovernor's own lock.
         auto resident = governor_.try_reserve(resident_cost);
-        auto transient = governor_.try_reserve(transient_cost);
+        auto transient = resident ? governor_.try_reserve(transient_cost) : std::nullopt;
+        if (!resident || !transient) {
+            return {AcquireError::BudgetExceeded, {}};
+        }
+        // Consume once, only after both admission checks and reservations succeed. Even a failed
+        // factory may leave physical allocations behind, so credit is not refunded until refresh.
+        if (admission_remaining_) {
+            *admission_remaining_ -= required;
+        }
+        ++*admission_revision_;
         slot.transition = ResourceState::Loading;
         lock.unlock();
         std::shared_ptr<Entry> entry;
@@ -121,7 +137,9 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             return {AcquireError::LoadFailed, {}};
         }
         slot.loaded = std::move(entry);
-        (void)transient->shrink(cost.working_extra);
+        const bool shrunk = transient->shrink(cost.working_extra);
+        assert(shrunk);
+        (void)shrunk;
         return {AcquireError::None, Lease(slot.loaded, std::move(*transient))};
     }
 }
@@ -265,14 +283,35 @@ bool ResourceManager::raise_memory_estimate(const std::string& id, MemoryEstimat
 
 std::size_t ResourceManager::trim_idle() {
     Lock lock(*mutex_);
-    std::size_t count = 0;
+    std::vector<Slot*> victims;
     for (auto& [id, slot] : slots_) {
         if (slot.loaded && !slot.loaded->leased && slot.transition == ResourceState::Unloaded) {
-            evict(slot, lock);
-            ++count;
+            victims.push_back(&slot);
         }
     }
-    return count;
+    if (victims.empty()) {
+        return 0;
+    }
+
+    // Pre-allocate before mutating slot transitions so OOM leaves manager state untouched.
+    std::vector<std::shared_ptr<Entry>> detached;
+    detached.reserve(victims.size());
+    for (Slot* victim : victims) {
+        victim->transition = ResourceState::Unloading;
+        victim->loaded->attached = false;
+        detached.push_back(std::move(victim->loaded));
+    }
+    ++*admission_revision_;
+
+    lock.unlock();
+    detached.clear();
+    lock.lock();
+
+    for (Slot* victim : victims) {
+        victim->transition = ResourceState::Unloaded;
+    }
+    ++*admission_revision_;
+    return victims.size();
 }
 
 std::optional<ResourceState> ResourceManager::state(const std::string& id) const {

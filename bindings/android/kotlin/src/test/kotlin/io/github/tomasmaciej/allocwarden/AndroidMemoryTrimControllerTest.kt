@@ -201,4 +201,42 @@ class AndroidMemoryTrimControllerTest {
             assertEquals(foregroundBudget, manager.memory().budgetBytes)
         }
     }
+
+    @Test
+    fun backgroundTransitionDoesNotRaiseBudgetAndForegroundClearsStaleState() {
+        // KT-06 regression 1: backgroundBudgetBytes > current budget must NOT raise budget.
+        AllocWarden.createManager(8L * 1024 * 1024).use { manager ->
+            val controller = AndroidMemoryTrimController(
+                manager = manager,
+                probe = null,
+                policy = TrimMemoryPolicy(backgroundBudgetBytes = 16L * 1024 * 1024),
+            )
+            val report = controller.onAppBackgrounded()
+            assertFalse(report.budgetAdjusted)
+            assertEquals(8L * 1024 * 1024, manager.memory().budgetBytes)
+            assertFalse(controller.onAppForegrounded())
+        }
+
+        // KT-06 regression 2: if budget is raised externally above saved foreground budget while
+        // backgrounded, onAppForegrounded() clears background state without lowering budget.
+        AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
+            val controller = AndroidMemoryTrimController(
+                manager = manager,
+                probe = null,
+                policy = TrimMemoryPolicy(backgroundBudgetBytes = 8L * 1024 * 1024),
+            )
+            assertTrue(controller.onAppBackgrounded().budgetAdjusted)
+            assertEquals(8L * 1024 * 1024, manager.memory().budgetBytes)
+
+            manager.setBudget(64L * 1024 * 1024)
+            assertFalse(controller.onAppForegrounded())
+            assertEquals(64L * 1024 * 1024, manager.memory().budgetBytes)
+
+            // Subsequent backgrounding captures the new 64 MB foreground budget properly.
+            assertTrue(controller.onAppBackgrounded().budgetAdjusted)
+            assertEquals(8L * 1024 * 1024, manager.memory().budgetBytes)
+            assertTrue(controller.onAppForegrounded())
+            assertEquals(64L * 1024 * 1024, manager.memory().budgetBytes)
+        }
+    }
 }

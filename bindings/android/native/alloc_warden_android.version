@@ -1,0 +1,8 @@
+{
+    global:
+        JNI_OnLoad;
+        JNI_OnUnload;
+        Java_io_github_tomasmaciej_allocwarden_NativeBridge_*;
+    local:
+        *;
+};

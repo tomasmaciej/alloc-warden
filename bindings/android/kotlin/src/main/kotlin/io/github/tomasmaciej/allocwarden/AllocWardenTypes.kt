@@ -25,7 +25,13 @@ class AllocWardenException(
     val status: AllocWardenStatus,
     message: String = "AllocWarden operation failed with status ${status.name} (${status.code})",
     cause: Throwable? = null,
-) : RuntimeException(message, cause)
+) : RuntimeException(message, cause) {
+    init {
+        require(status != AllocWardenStatus.OK) {
+            "AllocWardenException requires a non-OK status"
+        }
+    }
+}
 
 internal fun checkStatus(statusCode: Int, operation: String) {
     if (statusCode != AllocWardenStatus.OK.code) {

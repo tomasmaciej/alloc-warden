@@ -265,10 +265,13 @@ aw_memory_observation to_c(const aw::MemoryObservation& value) {
             static_cast<aw_memory_detail>(value.detail),
             steady_time_point_to_ns(value.sampled_at)};
 }
+bool valid_optional(aw_optional_bytes value) {
+    return value.present <= 1 && value.reserved == 0;
+}
 bool valid_observation(const aw_memory_observation& value) {
-    return value.resident.present <= 1 && value.proportional.present <= 1 &&
-           value.peak_resident.present <= 1 && value.swap.present <= 1 &&
-           value.total.present <= 1 && value.available.present <= 1 &&
+    return valid_optional(value.resident) && valid_optional(value.proportional) &&
+           valid_optional(value.peak_resident) && valid_optional(value.swap) &&
+           valid_optional(value.total) && valid_optional(value.available) &&
            value.resident_source >= AW_RESIDENT_UNAVAILABLE &&
            value.resident_source <= AW_RESIDENT_SMAPS_ROLLUP &&
            (value.detail == AW_MEMORY_BASIC || value.detail == AW_MEMORY_DETAILED);
@@ -662,7 +665,7 @@ aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expected_rev
     if (!out_snapshot)
         return AW_INVALID_ARGUMENT;
     *out_snapshot = {};
-    if (!manager || headroom.present > 1)
+    if (!manager || !valid_optional(headroom))
         return AW_INVALID_ARGUMENT;
     return boundary([&]() -> aw_status {
         auto result = manager->impl->update_admission_limit(expected_revision, from_c(headroom));
@@ -714,6 +717,7 @@ aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
             case aw::EstimateUpdateError::UnknownResource:
                 return AW_UNKNOWN_RESOURCE;
             case aw::EstimateUpdateError::Busy:
+                return AW_BUSY;
             case aw::EstimateUpdateError::Overflow:
                 return AW_ESTIMATE_REJECTED;
         }
@@ -767,7 +771,7 @@ aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate 
         // Validate exact C timestamps first; normalize to a nonzero native tick without narrowing.
         int64_t previous = run->baseline.sampled_at_ns;
         auto convert = [&](const aw_memory_observation& sample) {
-            const bool ordered = sample.sampled_at_ns && sample.sampled_at_ns >= previous;
+            const bool ordered = sample.sampled_at_ns > 0 && sample.sampled_at_ns >= previous;
             previous = sample.sampled_at_ns;
             auto converted = from_c(sample);
             if (!ordered)

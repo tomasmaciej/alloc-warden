@@ -26,8 +26,12 @@ class ResourceLease<T : Any> internal constructor(
         }
 
     override fun close() {
-        handle.close()
         cachedResource = null
+        try {
+            handle.close()
+        } finally {
+            cachedResource = null
+        }
     }
 }
 

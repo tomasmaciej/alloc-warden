@@ -32,14 +32,16 @@ struct SchedulerOptions {
 // start unjoined work using it. Cancellation is cooperative; the lease is held until return.
 using ResourceTask = std::function<void(Resource&, std::stop_token)>;
 
-// Invoked at most once per accepted task, outside the scheduler lock and after releasing
-// the resource lease, right before the task future becomes ready. Must not throw, wait on
-// this task, or destroy the scheduler.
+// Invoked exactly once for every submitted task (including immediate QueueFull/Stopped
+// rejections, where it runs synchronously on the submitting thread), outside the scheduler lock
+// and after releasing the resource lease, right before the task future becomes ready.
+// Must not throw, wait on this task, or destroy the scheduler.
 using TaskCompletionCallback = std::function<void(const TaskResult&)>;
 
 // Owns worker threads and shares ownership of the manager. Tasks for the same resource ID
 // are serialized within this scheduler. External manager calls may still cause Busy.
-// Higher priority eligible tasks run first; equal priority is FIFO at dispatch, not completion.
+// Priorities are strict (High > Normal > Low, without aging); equal priority is FIFO at
+// dispatch, not completion.
 // Do not block a worker waiting for another task on this scheduler or destroy it from a callback.
 // Destruction must not race with member calls and waits for running callbacks/factories to return.
 class TaskScheduler final {

@@ -82,9 +82,22 @@ class AllocWardenComponentCallbacks private constructor(
                 }
                 try {
                     val report = action()
-                    onReport?.invoke(report)
-                } catch (t: Throwable) {
-                    onError?.invoke(t)
+                    if (!closed) {
+                        onReport?.invoke(report)
+                    }
+                } catch (e: IllegalStateException) {
+                    if (!closed) {
+                        onError?.invoke(e)
+                    }
+                } catch (e: Exception) {
+                    onError?.invoke(e)
+                } catch (err: Error) {
+                    val handler = onError
+                    if (handler != null) {
+                        handler.invoke(err)
+                    } else {
+                        throw err
+                    }
                 }
             }
         } catch (e: RejectedExecutionException) {

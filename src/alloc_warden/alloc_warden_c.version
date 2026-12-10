@@ -1,0 +1,6 @@
+ALLOC_WARDEN_1 {
+    global:
+        aw_*;
+    local:
+        *;
+};

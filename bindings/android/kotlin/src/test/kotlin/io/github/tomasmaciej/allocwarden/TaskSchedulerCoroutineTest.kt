@@ -323,4 +323,49 @@ class TaskSchedulerCoroutineTest {
         }
         assertEquals(1, destroys.get())
     }
+
+    @Test
+    fun schedulerCloseDoesNotDeadlockWhenWorkerTouchesScheduler() = runBlocking {
+        // KT-02 regression: a worker invoking scheduler.requestStop() while another thread
+        // is inside scheduler.close() must get IllegalStateException instead of deadlocking.
+        val started = CountDownLatch(1)
+        val allowTouch = CountDownLatch(1)
+        val sawClosed = AtomicBoolean(false)
+
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("close-race") },
+                destroy = {},
+            )
+
+            val scheduler =
+                manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 8))
+            val task = scheduler.submit<FakeEngine, Unit>("llm") { _, stop ->
+                started.countDown()
+                allowTouch.await(5, TimeUnit.SECONDS)
+                // Wait briefly until close() has marked the handle closed.
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!scheduler.isClosed && System.nanoTime() < deadline) {
+                    Thread.sleep(1)
+                }
+                try {
+                    scheduler.requestStop()
+                } catch (_: IllegalStateException) {
+                    sawClosed.set(true)
+                }
+                assertTrue(stop.isStopRequested)
+            }
+
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val closer = Thread { scheduler.close() }
+            closer.start()
+            allowTouch.countDown()
+            closer.join(5_000)
+            assertTrue(!closer.isAlive, "scheduler.close() deadlocked!")
+            assertTrue(sawClosed.get())
+            task.close()
+        }
+    }
 }

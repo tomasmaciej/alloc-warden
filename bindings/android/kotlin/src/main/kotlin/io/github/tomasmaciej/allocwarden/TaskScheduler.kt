@@ -93,7 +93,9 @@ internal class TaskCallbackAdapter<T : Any, R>(
         } catch (t: Throwable) {
             failure = t
             when (t) {
-                is AllocWardenException -> t.status.code
+                is AllocWardenException ->
+                    if (t.status != AllocWardenStatus.OK) t.status.code
+                    else AllocWardenStatus.INTERNAL_ERROR.code
                 is OutOfMemoryError -> AllocWardenStatus.OUT_OF_MEMORY.code
                 else -> AllocWardenStatus.INTERNAL_ERROR.code
             }
@@ -230,9 +232,6 @@ class TaskScheduler internal constructor(
         val task = submit(resourceId, type, priority, block)
         return try {
             task.await()
-        } catch (ce: CancellationException) {
-            runCatching { task.cancel() }
-            throw ce
         } finally {
             task.close()
         }

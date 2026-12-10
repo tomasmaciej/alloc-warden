@@ -193,7 +193,8 @@ AW_API aw_status aw_stop_callback_register(const aw_stop_token* stop, aw_stop_ca
 AW_API void aw_stop_callback_destroy(aw_stop_callback* callback);
 
 /* Best-effort system measurements. A missing value is not a zero measurement.
- * All sizes are bytes; present flags must be 0 or 1. Probe destruction must not race
+ * All sizes are bytes; present flags must be 0 or 1 and reserved fields must be 0 on input.
+ * Probe destruction must not race
  * with sampling or pressure refresh. Calls on a live system probe may run concurrently. */
 typedef struct aw_memory_probe aw_memory_probe;
 typedef int32_t aw_memory_detail;
@@ -214,7 +215,8 @@ typedef struct aw_memory_observation {
     aw_optional_bytes available;
     aw_resident_source resident_source;
     aw_memory_detail detail;
-    /* Monotonic nanoseconds, unspecified epoch; zero is invalid for calibration. */
+    /* Monotonic nanoseconds, unspecified epoch; non-positive values are invalid for
+     * calibration. */
     int64_t sampled_at_ns;
 } aw_memory_observation;
 AW_API aw_status aw_memory_probe_create(aw_memory_probe** out_probe);
@@ -259,7 +261,8 @@ AW_API aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expec
 AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe* probe,
                                              const aw_pressure_options* options,
                                              aw_pressure_result* out_result);
-/* Rejects active resources and overflowing merged costs without changing existing estimates. */
+/* Returns AW_BUSY for active/loaded resources and AW_ESTIMATE_REJECTED on overflow,
+ * without changing existing estimates. */
 AW_API aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
                                            aw_memory_estimate minimum);
 

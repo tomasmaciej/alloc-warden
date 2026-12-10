@@ -57,6 +57,11 @@ if(ALLOC_WARDEN_BUILD_SHARED)
         target_compile_options(alloc_warden_shared PRIVATE /W4)
     else()
         target_compile_options(alloc_warden_shared PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+            set(ALLOC_WARDEN_C_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/alloc_warden/alloc_warden_c.version")
+            target_link_options(alloc_warden_shared PRIVATE "-Wl,--version-script=${ALLOC_WARDEN_C_VERSION_SCRIPT}")
+            set_target_properties(alloc_warden_shared PROPERTIES LINK_DEPENDS "${ALLOC_WARDEN_C_VERSION_SCRIPT}")
+        endif()
     endif()
 endif()
 
@@ -127,7 +132,7 @@ if(BUILD_TESTING)
     foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim
             loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
-            lru_deterministic_order batch_eviction_atomic)
+            lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -138,7 +143,7 @@ if(BUILD_TESTING)
             scheduler_resource_errors scheduler_exception scheduler_shutdown scheduler_lifetime
             scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
             scheduler_parallel_budget scheduler_concurrent_submit
-            scheduler_completion_callback scheduler_concurrent_stop)
+            scheduler_completion_callback scheduler_concurrent_stop scheduler_large_queue_priority)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -186,7 +191,12 @@ if(BUILD_TESTING)
             if(MSVC)
                 target_compile_options(alloc_warden_android_jni_host PRIVATE /W4)
             else()
-                target_compile_options(alloc_warden_android_jni_host PRIVATE -Wall -Wextra -Wpedantic)
+                target_compile_options(alloc_warden_android_jni_host PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+                if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    set(ALLOC_WARDEN_JNI_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/bindings/android/native/alloc_warden_android.version")
+                    target_link_options(alloc_warden_android_jni_host PRIVATE "-Wl,--version-script=${ALLOC_WARDEN_JNI_VERSION_SCRIPT}")
+                    set_target_properties(alloc_warden_android_jni_host PROPERTIES LINK_DEPENDS "${ALLOC_WARDEN_JNI_VERSION_SCRIPT}")
+                endif()
             endif()
             set_target_properties(alloc_warden_android_jni_host PROPERTIES
                 OUTPUT_NAME alloc_warden_android

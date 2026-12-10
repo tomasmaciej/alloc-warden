@@ -471,6 +471,43 @@ void batch_eviction_atomic() {
     CHECK(manager.state("c") == ResourceState::Ready);
 }
 
+void trim_idle_batch_atomic() {
+    std::latch entered(1), resume(1);
+    int live = 0, loads = 0;
+    ResourceManager manager(200);
+    CHECK(manager.register_resource(
+        {"a", {40, 0, 0}, [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
+    CHECK(manager.register_resource(fake("b", {40, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("c", {40, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("active", {40, 0, 0}, live, loads)));
+    CHECK(manager.acquire("a"));
+    CHECK(manager.acquire("b"));
+    CHECK(manager.acquire("c"));
+    auto active = manager.acquire("active");
+    CHECK(active);
+
+    const auto rev_before = manager.admission().revision;
+    std::size_t trimmed = 0;
+    std::jthread worker([&] { trimmed = manager.trim_idle(); });
+    entered.wait();
+    // All 3 idle resources must be marked Unloading together in one batch; active stays InUse.
+    const auto state_a = manager.state("a");
+    const auto state_b = manager.state("b");
+    const auto state_c = manager.state("c");
+    const auto state_active = manager.state("active");
+    resume.count_down();
+    worker.join();
+
+    CHECK(trimmed == 3);
+    CHECK(state_a == ResourceState::Unloading && state_b == ResourceState::Unloading &&
+          state_c == ResourceState::Unloading && state_active == ResourceState::InUse);
+    CHECK(manager.state("a") == ResourceState::Unloaded &&
+          manager.state("b") == ResourceState::Unloaded &&
+          manager.state("c") == ResourceState::Unloaded);
+    // Batch trim bumps admission revision at most twice regardless of victim count.
+    CHECK(manager.admission().revision == rev_before + 2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -495,7 +532,8 @@ int main(int argc, char** argv) {
         {"multi_eviction", multi_eviction},
         {"concurrent_budget", concurrent_budget},
         {"lru_deterministic_order", lru_deterministic_order},
-        {"batch_eviction_atomic", batch_eviction_atomic}};
+        {"batch_eviction_atomic", batch_eviction_atomic},
+        {"trim_idle_batch_atomic", trim_idle_batch_atomic}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;

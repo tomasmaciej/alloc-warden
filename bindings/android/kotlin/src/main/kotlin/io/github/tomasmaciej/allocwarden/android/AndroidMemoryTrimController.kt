@@ -113,6 +113,12 @@ class AndroidMemoryTrimController(
     fun onAppForegrounded(): Boolean =
         synchronized(stateLock) {
             val saved = foregroundBudgetBytes ?: return false
+            val currentBudget = manager.memory().budgetBytes
+            if (currentBudget >= saved) {
+                isBackgrounded = false
+                foregroundBudgetBytes = null
+                return false
+            }
             try {
                 manager.setBudget(saved)
                 isBackgrounded = false
@@ -166,7 +172,11 @@ class AndroidMemoryTrimController(
     private fun applyBackgroundBudgetIfConfigured(): Boolean {
         val targetBudget = policy.backgroundBudgetBytes ?: return false
         return synchronized(stateLock) {
-            val previousBudget = if (!isBackgrounded) manager.memory().budgetBytes else foregroundBudgetBytes
+            val currentBudget = manager.memory().budgetBytes
+            if (targetBudget >= currentBudget) {
+                return false
+            }
+            val previousBudget = if (!isBackgrounded) currentBudget else foregroundBudgetBytes
             try {
                 manager.setBudget(targetBudget)
                 if (!isBackgrounded) {

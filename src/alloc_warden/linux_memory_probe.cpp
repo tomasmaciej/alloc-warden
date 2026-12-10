@@ -61,6 +61,8 @@ LinuxMemoryProbe::LinuxMemoryProbe(std::filesystem::path proc_root)
 MemoryObservation LinuxMemoryProbe::sample(MemoryDetail detail) const {
     MemoryObservation observation;
     observation.detail = detail;
+    // Stamp before procfs reads so freshness checks stay conservative even under slow smaps reads.
+    observation.sampled_at = std::chrono::steady_clock::now();
     auto& process = observation.process;
     auto& device = observation.device;
 
@@ -116,7 +118,6 @@ MemoryObservation LinuxMemoryProbe::sample(MemoryDetail detail) const {
         }
         return !(saw_total && saw_available);
     });
-    observation.sampled_at = std::chrono::steady_clock::now();
     return observation;
 }
 

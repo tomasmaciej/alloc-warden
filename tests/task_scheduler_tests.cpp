@@ -545,6 +545,77 @@ void scheduler_concurrent_stop() {
     CHECK(result(running).status == TaskStatus::Cancelled);
 }
 
+void scheduler_large_queue_priority() {
+    auto manager = std::make_shared<ResourceManager>(1024);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(manager->register_resource(
+            {"r" + std::to_string(i), {16, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    }
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4, .max_pending_tasks = 512});
+
+    // Block r0 while queuing mixed priorities and cancelling a subset in O(1).
+    Gate gate;
+    std::latch blocker_entered(1);
+    auto blocker = scheduler.submit("r0", [&](Resource&, std::stop_token token) {
+        blocker_entered.count_down();
+        gate.wait(token);
+    });
+    blocker_entered.wait();
+
+    std::mutex order_mutex;
+    std::vector<int> order;
+    std::vector<TaskScheduler::TaskHandle> handles;
+    for (int i = 0; i < 60; ++i) {
+        const auto prio = (i % 3 == 0)   ? TaskPriority::Low
+                          : (i % 3 == 1) ? TaskPriority::Normal
+                                         : TaskPriority::High;
+        handles.push_back(scheduler.submit(
+            "r0",
+            [&, prio](Resource&, std::stop_token) {
+                std::lock_guard lock(order_mutex);
+                order.push_back(static_cast<int>(prio));
+            },
+            prio));
+    }
+    // Cancel every 6th queued job before releasing blocker.
+    int cancelled_count = 0;
+    for (std::size_t i = 0; i < handles.size(); i += 6) {
+        CHECK(handles[i].cancel());
+        ++cancelled_count;
+    }
+
+    // Parallel work on r1..r3 must proceed while r0 is blocked.
+    std::atomic<int> other_done{0};
+    std::vector<TaskScheduler::TaskHandle> others;
+    for (int i = 0; i < 90; ++i) {
+        others.push_back(scheduler.submit("r" + std::to_string(1 + (i % 3)),
+                                          [&](Resource&, std::stop_token) { ++other_done; }));
+    }
+    for (auto& h : others) {
+        CHECK(result(h).status == TaskStatus::Completed);
+    }
+    CHECK(other_done.load() == 90);
+
+    gate.release();
+    CHECK(result(blocker).status == TaskStatus::Completed);
+    int completed_count = 0;
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        const auto res = result(handles[i]);
+        if (i % 6 == 0) {
+            CHECK(res.status == TaskStatus::Cancelled);
+        } else {
+            CHECK(res.status == TaskStatus::Completed);
+            ++completed_count;
+        }
+    }
+    CHECK(completed_count + cancelled_count == 60);
+    // Strict priority order: non-increasing sequence (High=2, then Normal=1, then Low=0).
+    CHECK(order.size() == static_cast<std::size_t>(completed_count));
+    for (std::size_t i = 1; i < order.size(); ++i) {
+        CHECK(order[i - 1] >= order[i]);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -568,6 +639,7 @@ int main(int argc, char** argv) {
         {"scheduler_concurrent_submit", scheduler_concurrent_submit},
         {"scheduler_completion_callback", scheduler_completion_callback},
         {"scheduler_concurrent_stop", scheduler_concurrent_stop},
+        {"scheduler_large_queue_priority", scheduler_large_queue_priority},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

@@ -187,6 +187,13 @@ static void calibration(void) {
     work_samples[0].sampled_at_ns = 2;
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &r) == AW_OK);
     CHECK(r.error == AW_CALIBRATION_INVALID_CHRONOLOGY && !r.has_recommended);
+    /* ABI-03: negative timestamps must be rejected as invalid chronology. */
+    aw_memory_observation neg_load[] = {observation(-50, 190)};
+    aw_memory_observation neg_work[] = {observation(-10, 180)};
+    aw_calibration_run neg_run = {observation(-100, 20), neg_load, 1,
+                                  observation(-20, 160), neg_work, 1};
+    CHECK(aw_calibrate_memory(&neg_run, (aw_memory_estimate){0}, NULL, &r) == AW_OK);
+    CHECK(r.error == AW_CALIBRATION_INVALID_CHRONOLOGY && !r.has_recommended);
     work_samples[0] = observation(4, UINT64_MAX);
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &r) == AW_OK);
     CHECK(r.error == AW_CALIBRATION_OVERFLOW && r.has_observed && !r.has_recommended);
@@ -200,8 +207,7 @@ static void estimate(void) {
     CHECK(e.resident == 50 && e.initialization_extra == 20 && e.working_extra == 15);
     aw_lease* lease = NULL;
     CHECK(aw_manager_acquire(m, "model", &lease) == AW_OK);
-    CHECK(aw_manager_raise_estimate(m, "model", (aw_memory_estimate){60, 0, 0}) ==
-          AW_ESTIMATE_REJECTED);
+    CHECK(aw_manager_raise_estimate(m, "model", (aw_memory_estimate){60, 0, 0}) == AW_BUSY);
     aw_lease_destroy(lease);
     CHECK(aw_manager_unload(m, "model") == AW_OK);
     CHECK(aw_manager_raise_estimate(m, "model", (aw_memory_estimate){UINT64_MAX, 0, 0}) ==
@@ -224,6 +230,9 @@ static void invalid(void) {
     aw_admission_snapshot a;
     CHECK(aw_manager_update_admission(m, 0, (aw_optional_bytes){1, 2, 0}, &a) ==
           AW_INVALID_ARGUMENT);
+    /* ABI-01: non-zero reserved field in aw_optional_bytes must be rejected. */
+    CHECK(aw_manager_update_admission(m, 0, (aw_optional_bytes){1, 1, 1}, &a) ==
+          AW_INVALID_ARGUMENT);
     aw_calibration_run run = {0};
     run.loading_count = 1;
     aw_calibration_result cr;
@@ -234,6 +243,9 @@ static void invalid(void) {
     run.baseline.resident_source = 999;
     run.resident.detail = 999;
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);
+    aw_calibration_run bad_res = {0};
+    bad_res.baseline.resident.reserved = 1;
+    CHECK(aw_calibrate_memory(&bad_res, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);
     aw_stop_callback* sc = NULL;
     CHECK(aw_stop_callback_register(NULL, NULL, NULL, &sc) == AW_INVALID_ARGUMENT && !sc);
     aw_stop_callback_destroy(NULL);

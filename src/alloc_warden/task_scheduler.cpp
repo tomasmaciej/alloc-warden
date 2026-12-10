@@ -1,16 +1,39 @@
 #include "alloc_warden/task_scheduler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
+#include <iterator>
 #include <list>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace alloc_warden {
 
+namespace {
+
+constexpr std::size_t kPriorityCount = 3;
+
+constexpr std::size_t priority_index(TaskPriority priority) noexcept {
+    switch (priority) {
+        case TaskPriority::Low:
+            return 0;
+        case TaskPriority::Normal:
+            return 1;
+        case TaskPriority::High:
+            return 2;
+    }
+    return 1;
+}
+
+}  // namespace
+
 struct TaskScheduler::Job {
     enum class Phase { Pending, Running, Finished };
+    using Queue = std::list<std::shared_ptr<Job>>;
 
     std::string resource_id;
     ResourceTask task;
@@ -18,7 +41,9 @@ struct TaskScheduler::Job {
     TaskPriority priority;
     std::promise<TaskResult> promise;
     std::stop_source stop;
+    Queue::iterator queue_pos{};
     Phase phase = Phase::Pending;
+    bool in_queue = false;
     bool cancellation_requested = false;
     bool stop_dispatched = false;
 
@@ -46,34 +71,47 @@ struct TaskScheduler::Job {
 };
 
 struct TaskScheduler::State {
-    using Queue = std::list<std::shared_ptr<Job>>;
+    using Queue = Job::Queue;
+    struct NextJob {
+        std::size_t priority = kPriorityCount;
+        Queue::iterator it{};
+
+        bool found() const noexcept {
+            return priority < kPriorityCount;
+        }
+    };
+
     std::shared_ptr<ResourceManager> manager;
     const SchedulerOptions options;
     std::mutex mutex;
     std::condition_variable changed;
     std::condition_variable stop_cv;
-    Queue pending;
+    std::array<Queue, kPriorityCount> pending;
+    std::size_t pending_count = 0;
     Queue running;
+    // Views into Job::resource_id strings owned by running jobs (erased before removing from
+    // running).
+    std::unordered_set<std::string_view> busy_resources;
     bool closing = false;
     bool stop_completed = false;
     std::thread::id stop_thread_id{};
 
     State(std::shared_ptr<ResourceManager> resource_manager, SchedulerOptions config)
-        : manager(std::move(resource_manager)), options(config) {}
+        : manager(std::move(resource_manager)), options(config) {
+        busy_resources.reserve(config.max_concurrent_tasks);
+    }
 
-    // Requires mutex. List order is submission order; skip resources already in use by workers.
-    Queue::iterator next() {
-        auto best = pending.end();
-        for (auto it = pending.begin(); it != pending.end(); ++it) {
-            const auto& job = *it;
-            const bool busy = std::any_of(running.begin(), running.end(), [&](const auto& other) {
-                return other->resource_id == job->resource_id;
-            });
-            if (!busy && (best == pending.end() || job->priority > (*best)->priority)) {
-                best = it;
+    // Requires mutex. Checks High -> Normal -> Low in FIFO order, skipping busy resources in O(1).
+    NextJob next() {
+        for (std::size_t p = kPriorityCount; p-- > 0;) {
+            auto& queue = pending[p];
+            for (auto it = queue.begin(); it != queue.end(); ++it) {
+                if (!busy_resources.contains((*it)->resource_id)) {
+                    return {p, it};
+                }
             }
         }
-        return best;
+        return {};
     }
 };
 
@@ -100,7 +138,11 @@ bool TaskScheduler::TaskHandle::cancel() const {
         }
         job->cancellation_requested = true;
         if (job->phase == Job::Phase::Pending) {
-            state->pending.remove(job);
+            if (job->in_queue) {
+                state->pending[priority_index(job->priority)].erase(job->queue_pos);
+                job->in_queue = false;
+                --state->pending_count;
+            }
             job->phase = Job::Phase::Finished;
             pending = true;
         } else {
@@ -112,7 +154,6 @@ bool TaskScheduler::TaskHandle::cancel() const {
     } else {
         job->stop.request_stop();
     }
-    state->changed.notify_all();
     return true;
 }
 
@@ -159,10 +200,14 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
         std::lock_guard lock(state_->mutex);
         if (state_->closing) {
             rejected = TaskStatus::Stopped;
-        } else if (state_->pending.size() >= state_->options.max_pending_tasks) {
+        } else if (state_->pending_count >= state_->options.max_pending_tasks) {
             rejected = TaskStatus::QueueFull;
         } else {
-            state_->pending.push_back(job);
+            auto& queue = state_->pending[priority_index(priority)];
+            queue.push_back(job);
+            job->queue_pos = std::prev(queue.end());
+            job->in_queue = true;
+            ++state_->pending_count;
         }
         if (rejected != TaskStatus::Completed) {
             job->phase = Job::Phase::Finished;
@@ -189,8 +234,12 @@ void TaskScheduler::request_stop() {
         }
         state_->closing = true;
         state_->stop_thread_id = std::this_thread::get_id();
-        pending.splice(pending.end(), state_->pending);
+        for (std::size_t p = kPriorityCount; p-- > 0;) {
+            pending.splice(pending.end(), state_->pending[p]);
+        }
+        state_->pending_count = 0;
         for (const auto& job : pending) {
+            job->in_queue = false;
             job->phase = Job::Phase::Finished;
             job->cancellation_requested = true;
         }
@@ -234,19 +283,22 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
         std::shared_ptr<Job> job;
         {
             std::unique_lock lock(state->mutex);
-            State::Queue::iterator it = state->pending.end();
+            State::NextJob next;
             state->changed.wait(lock, [&] {
                 if (state->closing) {
                     return true;
                 }
-                it = state->next();
-                return it != state->pending.end();
+                next = state->next();
+                return next.found();
             });
             if (state->closing) {
                 return;
             }
-            job = *it;
-            state->running.splice(state->running.end(), state->pending, it);
+            job = *next.it;
+            state->busy_resources.insert(job->resource_id);
+            state->running.splice(state->running.end(), state->pending[next.priority], next.it);
+            --state->pending_count;
+            job->queue_pos = next.it;
             job->phase = Job::Phase::Running;
         }
         TaskResult result{TaskStatus::Completed, AcquireError::None, {}};
@@ -270,15 +322,23 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
         } catch (...) {
             result = {TaskStatus::Failed, AcquireError::None, std::current_exception()};
         }
+        bool has_pending = false;
         {
             std::lock_guard lock(state->mutex);
             if (job->cancellation_requested) {
                 result = {TaskStatus::Cancelled, AcquireError::None, {}};
             }
             job->phase = Job::Phase::Finished;
-            state->running.remove(job);
+            state->busy_resources.erase(job->resource_id);
+            if (job->in_queue) {
+                state->running.erase(job->queue_pos);
+                job->in_queue = false;
+            }
+            has_pending = state->pending_count > 0;
         }
-        state->changed.notify_all();
+        if (has_pending) {
+            state->changed.notify_one();
+        }
         job->finish(std::move(result));
     }
 }
