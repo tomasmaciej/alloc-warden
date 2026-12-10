@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@ALLOC_WARDEN_PC_LIBDIR@
+includedir=@ALLOC_WARDEN_PC_INCLUDEDIR@
+
+Name: AllocWarden C ABI
+Description: Stable C11 shared ABI for AllocWarden memory and resource runtime
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lalloc_warden_c
+Cflags: -I${includedir} -DAW_SHARED

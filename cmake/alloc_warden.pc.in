@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@ALLOC_WARDEN_PC_LIBDIR@
+includedir=@ALLOC_WARDEN_PC_INCLUDEDIR@
+
+Name: AllocWarden
+Description: Zero-dependency C++20 memory and resource management runtime with stable C11 ABI
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lalloc_warden
+Libs.private: @ALLOC_WARDEN_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

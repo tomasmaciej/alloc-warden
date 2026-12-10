@@ -3,7 +3,9 @@ project(AllocWarden VERSION 0.1.0 LANGUAGES C CXX)
 
 option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
 option(ALLOC_WARDEN_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang)" OFF)
-option(ALLOC_WARDEN_BUILD_SHARED "Build AllocWarden as a shared library" OFF)
+option(ALLOC_WARDEN_BUILD_SHARED "Build AllocWarden shared C ABI library (AllocWarden::CShared)" OFF)
+option(ALLOC_WARDEN_BUILD_TESTS "Build AllocWarden test suite" ${PROJECT_IS_TOP_LEVEL})
+option(ALLOC_WARDEN_INSTALL "Generate CMake install, export, and pkg-config targets" ${PROJECT_IS_TOP_LEVEL})
 
 find_package(Threads REQUIRED)
 set(ALLOC_WARDEN_SOURCES
@@ -25,7 +27,11 @@ add_library(AllocWarden::Runtime ALIAS alloc_warden)
 target_compile_features(alloc_warden PUBLIC cxx_std_20)
 target_include_directories(alloc_warden PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
 target_link_libraries(alloc_warden PUBLIC Threads::Threads)
-set_target_properties(alloc_warden PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+set_target_properties(alloc_warden PROPERTIES
+    EXPORT_NAME Runtime
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
 endif()
@@ -49,6 +55,9 @@ if(ALLOC_WARDEN_BUILD_SHARED)
     endif()
     set_target_properties(alloc_warden_shared PROPERTIES
         OUTPUT_NAME alloc_warden_c
+        EXPORT_NAME CShared
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
         CXX_EXTENSIONS OFF
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
@@ -92,10 +101,112 @@ elseif(ALLOC_WARDEN_ENABLE_TSAN)
     endif()
 endif()
 
+
+if(ALLOC_WARDEN_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    target_include_directories(alloc_warden PUBLIC "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+    set(ALLOC_WARDEN_INSTALL_TARGETS alloc_warden)
+    if(ALLOC_WARDEN_BUILD_SHARED)
+        target_include_directories(alloc_warden_shared PUBLIC "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+        list(APPEND ALLOC_WARDEN_INSTALL_TARGETS alloc_warden_shared)
+    endif()
+
+    install(TARGETS ${ALLOC_WARDEN_INSTALL_TARGETS}
+        EXPORT AllocWardenTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+
+    set(ALLOC_WARDEN_PUBLIC_HEADERS
+        src/alloc_warden/alloc_warden.h
+        src/alloc_warden/memory_calibration.hpp
+        src/alloc_warden/memory_governor.hpp
+        src/alloc_warden/memory_pressure.hpp
+        src/alloc_warden/memory_probe.hpp
+        src/alloc_warden/resource.hpp
+        src/alloc_warden/resource_manager.hpp
+        src/alloc_warden/task_scheduler.hpp
+    )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+        list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/linux_memory_probe.hpp)
+    endif()
+
+    install(FILES ${ALLOC_WARDEN_PUBLIC_HEADERS}
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/alloc_warden"
+    )
+
+    set(ALLOC_WARDEN_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/AllocWarden")
+
+    install(EXPORT AllocWardenTargets
+        FILE AllocWardenTargets.cmake
+        NAMESPACE AllocWarden::
+        DESTINATION "${ALLOC_WARDEN_CMAKE_CONFIG_DIR}"
+    )
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AllocWardenConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/AllocWardenConfig.cmake"
+        INSTALL_DESTINATION "${ALLOC_WARDEN_CMAKE_CONFIG_DIR}"
+    )
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/AllocWardenConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/AllocWardenConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/AllocWardenConfigVersion.cmake"
+        DESTINATION "${ALLOC_WARDEN_CMAKE_CONFIG_DIR}"
+    )
+
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(ALLOC_WARDEN_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(ALLOC_WARDEN_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(ALLOC_WARDEN_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        set(ALLOC_WARDEN_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(APPLE)
+        set(ALLOC_WARDEN_PC_LIBS_PRIVATE "-lc++ -pthread")
+    elseif(UNIX)
+        set(ALLOC_WARDEN_PC_LIBS_PRIVATE "-lstdc++ -pthread")
+    else()
+        set(ALLOC_WARDEN_PC_LIBS_PRIVATE "")
+    endif()
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alloc_warden.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/alloc_warden.pc"
+        @ONLY
+    )
+    set(ALLOC_WARDEN_PC_FILES "${CMAKE_CURRENT_BINARY_DIR}/alloc_warden.pc")
+
+    if(ALLOC_WARDEN_BUILD_SHARED)
+        configure_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alloc_warden_c.pc.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/alloc_warden_c.pc"
+            @ONLY
+        )
+        list(APPEND ALLOC_WARDEN_PC_FILES "${CMAKE_CURRENT_BINARY_DIR}/alloc_warden_c.pc")
+    endif()
+
+    install(FILES ${ALLOC_WARDEN_PC_FILES}
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    )
+endif()
+
 if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
 endif()
-if(BUILD_TESTING)
+if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     if(ALLOC_WARDEN_BUILD_SHARED)
         set(ALLOC_WARDEN_C_API_TEST_LIB AllocWarden::CShared)
     else()
