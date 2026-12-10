@@ -32,16 +32,16 @@ jobs:
             -DALLOC_WARDEN_BUILD_BENCHMARKS=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF \
             -DALLOC_WARDEN_INSTALL=ON
           cmake --build build/macos
-          ctest --test-dir build/macos --output-on-failure
+          ctest --test-dir build/macos --no-tests=error --output-on-failure
 
           lib="build/macos/liballoc_warden_c.dylib"
-          leaked="$(nm -gU "$lib" | awk '$3 !~ /^_aw_/')"
+          leaked="$(nm -gU "$lib" | awk 'NF >= 3 && $3 !~ /^_aw_/')"
           if [ -n "$leaked" ]; then
             echo "Leaked symbols in $lib:"
             echo "$leaked"
             exit 1
           fi
-          count="$(nm -gU "$lib" | awk '$3 ~ /^_aw_/' | wc -l | tr -d ' ')"
+          count="$(nm -gU "$lib" | awk 'NF >= 3 && $3 ~ /^_aw_/' | wc -l | tr -d ' ')"
           echo "Exported Mach-O _aw_* symbols: $count"
           test "$count" -eq 32
       - name: Verify install, module.modulemap, and find_package consumer
@@ -74,15 +74,21 @@ jobs:
       - name: Build and test with MSVC + Ninja
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
           cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_SHARED=ON `
             -DALLOC_WARDEN_BUILD_BENCHMARKS=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF `
             -DALLOC_WARDEN_INSTALL=ON
           cmake --build build/windows
-          ctest --test-dir build/windows --output-on-failure
+          ctest --test-dir build/windows --no-tests=error --output-on-failure
       - name: Verify install and find_package consumer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
           $prefix = "C:/aw-install"
           if (Test-Path $prefix) { Remove-Item -Recurse -Force $prefix }
           if (Test-Path C:/aw-consumer-build) { Remove-Item -Recurse -Force C:/aw-consumer-build }
@@ -95,6 +101,4 @@ jobs:
 
           $env:PATH = "$prefix/bin;$env:PATH"
           & C:/aw-consumer-build/use_cpp.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & C:/aw-consumer-build/use_c.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

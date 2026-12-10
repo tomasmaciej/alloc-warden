@@ -206,7 +206,9 @@ if(ALLOC_WARDEN_INSTALL)
         set(ALLOC_WARDEN_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
         set(ALLOC_WARDEN_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
     else()
-        file(RELATIVE_PATH _aw_pc_prefix_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+        file(RELATIVE_PATH _aw_pc_prefix_rel
+            "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+            "${CMAKE_CURRENT_BINARY_DIR}")
         string(REGEX REPLACE "/$" "" _aw_pc_prefix_rel "${_aw_pc_prefix_rel}")
         set(ALLOC_WARDEN_PC_PREFIX "\${pcfiledir}/${_aw_pc_prefix_rel}")
         set(ALLOC_WARDEN_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
