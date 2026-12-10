@@ -5,6 +5,7 @@ option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
 option(ALLOC_WARDEN_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang)" OFF)
 option(ALLOC_WARDEN_BUILD_SHARED "Build AllocWarden shared C ABI library (AllocWarden::CShared)" OFF)
 option(ALLOC_WARDEN_BUILD_TESTS "Build AllocWarden test suite" ${PROJECT_IS_TOP_LEVEL})
+option(ALLOC_WARDEN_BUILD_BENCHMARKS "Build AllocWarden microbenchmarks" OFF)
 option(ALLOC_WARDEN_INSTALL "Generate CMake install, export, and pkg-config targets" ${PROJECT_IS_TOP_LEVEL})
 
 find_package(Threads REQUIRED)
@@ -287,6 +288,20 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
         endforeach()
     endif()
 
+    add_executable(alloc_warden_stress_tests tests/stress_tests.cpp)
+    target_link_libraries(alloc_warden_stress_tests PRIVATE AllocWarden::Runtime)
+    if(MSVC)
+        target_compile_options(alloc_warden_stress_tests PRIVATE /W4)
+    else()
+        target_compile_options(alloc_warden_stress_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+    endif()
+    foreach(test_name IN ITEMS stress_lru_trim_contention stress_scheduler_cancel_stop_callbacks
+            stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue)
+        add_test(NAME ${test_name} COMMAND alloc_warden_stress_tests ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 LABELS "stress")
+    endforeach()
+
     # The JNI bridge can be exercised on a desktop JVM without an Android device.
     # Android builds compile the same source through bindings/android/CMakeLists.txt.
     if(NOT ANDROID)
@@ -350,6 +365,24 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     endif()
 endif()
 
+
+if(ALLOC_WARDEN_BUILD_BENCHMARKS)
+    add_executable(alloc_warden_benchmarks benchmarks/alloc_warden_benchmarks.cpp)
+    target_compile_features(alloc_warden_benchmarks PRIVATE cxx_std_20)
+    target_link_libraries(alloc_warden_benchmarks PRIVATE AllocWarden::Runtime)
+    set_target_properties(alloc_warden_benchmarks PROPERTIES CXX_EXTENSIONS OFF)
+    if(MSVC)
+        target_compile_options(alloc_warden_benchmarks PRIVATE /W4)
+    else()
+        target_compile_options(alloc_warden_benchmarks PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+    endif()
+    if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
+        add_test(NAME benchmarks_smoke COMMAND alloc_warden_benchmarks --quick)
+        set_tests_properties(benchmarks_smoke PROPERTIES TIMEOUT 60 LABELS "benchmark")
+    endif()
+endif()
+
 # Explicit developer targets: normal builds never modify source files.
 if(PROJECT_IS_TOP_LEVEL)
     find_program(CLANG_FORMAT_EXECUTABLE NAMES clang-format clang-format-22 clang-format-21 clang-format-20 clang-format-19 clang-format-18 clang-format-17 clang-format-16)
@@ -359,7 +392,9 @@ if(PROJECT_IS_TOP_LEVEL)
         "${PROJECT_SOURCE_DIR}/tests/*.hpp" "${PROJECT_SOURCE_DIR}/tests/*.h"
         "${PROJECT_SOURCE_DIR}/tests/*.cpp" "${PROJECT_SOURCE_DIR}/tests/*.c"
         "${PROJECT_SOURCE_DIR}/bindings/*.hpp" "${PROJECT_SOURCE_DIR}/bindings/*.h"
-        "${PROJECT_SOURCE_DIR}/bindings/*.cpp" "${PROJECT_SOURCE_DIR}/bindings/*.c")
+        "${PROJECT_SOURCE_DIR}/bindings/*.cpp" "${PROJECT_SOURCE_DIR}/bindings/*.c"
+        "${PROJECT_SOURCE_DIR}/benchmarks/*.hpp" "${PROJECT_SOURCE_DIR}/benchmarks/*.h"
+        "${PROJECT_SOURCE_DIR}/benchmarks/*.cpp" "${PROJECT_SOURCE_DIR}/benchmarks/*.c")
     if(CLANG_FORMAT_EXECUTABLE)
         add_custom_target(format
             COMMAND "${CLANG_FORMAT_EXECUTABLE}" --style=file -i ${ALLOC_WARDEN_FORMAT_FILES}
