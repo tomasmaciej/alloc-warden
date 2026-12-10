@@ -85,6 +85,8 @@ static_assert(static_cast<int32_t>(aw::ResidentMemorySource::ProcessStatus) ==
               AW_RESIDENT_PROCESS_STATUS);
 static_assert(static_cast<int32_t>(aw::ResidentMemorySource::SmapsRollup) ==
               AW_RESIDENT_SMAPS_ROLLUP);
+static_assert(static_cast<int32_t>(aw::ResidentMemorySource::MachTaskInfo) ==
+              AW_RESIDENT_MACH_TASK_INFO);
 static_assert(static_cast<int32_t>(aw::MemoryPressure::Unknown) == AW_PRESSURE_UNKNOWN);
 static_assert(static_cast<int32_t>(aw::MemoryPressure::Normal) == AW_PRESSURE_NORMAL);
 static_assert(static_cast<int32_t>(aw::MemoryPressure::Low) == AW_PRESSURE_LOW);
@@ -273,7 +275,7 @@ bool valid_observation(const aw_memory_observation& value) {
            valid_optional(value.peak_resident) && valid_optional(value.swap) &&
            valid_optional(value.total) && valid_optional(value.available) &&
            value.resident_source >= AW_RESIDENT_UNAVAILABLE &&
-           value.resident_source <= AW_RESIDENT_SMAPS_ROLLUP &&
+           value.resident_source <= AW_RESIDENT_MACH_TASK_INFO &&
            (value.detail == AW_MEMORY_BASIC || value.detail == AW_MEMORY_DETAILED);
 }
 aw::MemoryObservation from_c(const aw_memory_observation& value) {

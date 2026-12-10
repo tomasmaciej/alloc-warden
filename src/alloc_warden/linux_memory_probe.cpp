@@ -1,3 +1,5 @@
+#if defined(__linux__) || defined(__ANDROID__)
+
 #include "alloc_warden/linux_memory_probe.hpp"
 
 #include <charconv>
@@ -122,3 +124,5 @@ MemoryObservation LinuxMemoryProbe::sample(MemoryDetail detail) const {
 }
 
 }  // namespace alloc_warden
+
+#endif  // defined(__linux__) || defined(__ANDROID__)

@@ -25,7 +25,7 @@ jobs:
           if ! command -v ninja >/dev/null 2>&1; then
             brew install ninja
           fi
-      - name: Build, test, install, and verify find_package consumer
+      - name: Build, test C++/AppleMemoryProbe, and verify Mach-O dynamic exports
         run: |
           cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_SHARED=ON \
@@ -34,15 +34,33 @@ jobs:
           cmake --build build/macos
           ctest --test-dir build/macos --output-on-failure
 
+          lib="build/macos/liballoc_warden_c.dylib"
+          leaked="$(nm -gU "$lib" | awk '$3 !~ /^_aw_/')"
+          if [ -n "$leaked" ]; then
+            echo "Leaked symbols in $lib:"
+            echo "$leaked"
+            exit 1
+          fi
+          count="$(nm -gU "$lib" | awk '$3 ~ /^_aw_/' | wc -l | tr -d ' ')"
+          echo "Exported Mach-O _aw_* symbols: $count"
+          test "$count" -eq 32
+      - name: Verify install, module.modulemap, and find_package consumer
+        run: |
           prefix="/tmp/aw-install-macos"
           rm -rf "$prefix" /tmp/aw-consumer-build
           cmake --install build/macos --prefix "$prefix"
+          test -f "$prefix/include/alloc_warden/module.modulemap"
+          test -f "$prefix/include/alloc_warden/apple_memory_probe.hpp"
 
           cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
             -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build /tmp/aw-consumer-build
           /tmp/aw-consumer-build/use_cpp
           /tmp/aw-consumer-build/use_c
+      - name: Build and run SwiftPM binding tests (AllocWarden + CAllocWarden)
+        run: |
+          swift --version
+          swift test --parallel
 
   windows-msvc:
     name: Windows (MSVC x64, Shared C ABI & Install)

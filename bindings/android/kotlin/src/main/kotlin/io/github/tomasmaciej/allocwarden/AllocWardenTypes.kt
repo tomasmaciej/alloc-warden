@@ -78,7 +78,8 @@ enum class MemoryDetail(internal val nativeValue: Int) {
 enum class ResidentMemorySource(internal val nativeValue: Int) {
     UNAVAILABLE(0),
     PROCESS_STATUS(1),
-    SMAPS_ROLLUP(2);
+    SMAPS_ROLLUP(2),
+    MACH_TASK_INFO(3);
 
     companion object {
         internal fun fromNative(value: Int): ResidentMemorySource =

@@ -200,7 +200,12 @@ typedef struct aw_memory_probe aw_memory_probe;
 typedef int32_t aw_memory_detail;
 enum { AW_MEMORY_BASIC = 0, AW_MEMORY_DETAILED = 1 };
 typedef int32_t aw_resident_source;
-enum { AW_RESIDENT_UNAVAILABLE = 0, AW_RESIDENT_PROCESS_STATUS = 1, AW_RESIDENT_SMAPS_ROLLUP = 2 };
+enum {
+    AW_RESIDENT_UNAVAILABLE = 0,
+    AW_RESIDENT_PROCESS_STATUS = 1,
+    AW_RESIDENT_SMAPS_ROLLUP = 2,
+    AW_RESIDENT_MACH_TASK_INFO = 3
+};
 typedef struct aw_optional_bytes {
     uint64_t value;
     uint32_t present;

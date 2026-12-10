@@ -1,0 +1,4 @@
+module CAllocWarden {
+    header "alloc_warden.h"
+    export *
+}

@@ -22,6 +22,8 @@ set(ALLOC_WARDEN_SOURCES
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     # Android shares the Linux procfs memory interfaces used by this backend.
     list(APPEND ALLOC_WARDEN_SOURCES src/alloc_warden/linux_memory_probe.cpp)
+elseif(APPLE)
+    list(APPEND ALLOC_WARDEN_SOURCES src/alloc_warden/apple_memory_probe.cpp)
 endif()
 
 add_library(alloc_warden STATIC ${ALLOC_WARDEN_SOURCES})
@@ -36,6 +38,8 @@ set_target_properties(alloc_warden PROPERTIES
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
+elseif(APPLE)
+    target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_APPLE_MEMORY_PROBE=1)
 endif()
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     include(CheckCXXSourceCompiles)
@@ -71,6 +75,8 @@ if(ALLOC_WARDEN_BUILD_SHARED)
     target_compile_definitions(alloc_warden_shared PRIVATE AW_SHARED_BUILD INTERFACE AW_SHARED)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
         target_compile_definitions(alloc_warden_shared PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
+    elseif(APPLE)
+        target_compile_definitions(alloc_warden_shared PRIVATE ALLOC_WARDEN_HAS_APPLE_MEMORY_PROBE=1)
     endif()
     set_target_properties(alloc_warden_shared PROPERTIES
         OUTPUT_NAME alloc_warden_c
@@ -92,6 +98,10 @@ if(ALLOC_WARDEN_BUILD_SHARED)
             set(ALLOC_WARDEN_C_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/alloc_warden/alloc_warden_c.version")
             target_link_options(alloc_warden_shared PRIVATE "-Wl,--version-script=${ALLOC_WARDEN_C_VERSION_SCRIPT}")
             set_target_properties(alloc_warden_shared PROPERTIES LINK_DEPENDS "${ALLOC_WARDEN_C_VERSION_SCRIPT}")
+        elseif(APPLE)
+            set(ALLOC_WARDEN_C_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/alloc_warden/alloc_warden_c.exports")
+            target_link_options(alloc_warden_shared PRIVATE "-Wl,-exported_symbols_list,${ALLOC_WARDEN_C_EXPORTS_FILE}")
+            set_target_properties(alloc_warden_shared PROPERTIES LINK_DEPENDS "${ALLOC_WARDEN_C_EXPORTS_FILE}")
         endif()
     endif()
 endif()
@@ -154,10 +164,16 @@ if(ALLOC_WARDEN_INSTALL)
     )
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
         list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/linux_memory_probe.hpp)
+    elseif(APPLE)
+        list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/apple_memory_probe.hpp)
     endif()
 
     install(FILES ${ALLOC_WARDEN_PUBLIC_HEADERS}
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/alloc_warden"
+    )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alloc_warden_installed.modulemap"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/alloc_warden"
+        RENAME "module.modulemap"
     )
 
     set(ALLOC_WARDEN_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/AllocWarden")
@@ -309,6 +325,14 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
                 memory_probe_malformed memory_probe_overflow memory_probe_partial
                 memory_probe_live memory_probe_budget_independence memory_probe_concurrent)
             add_test(NAME ${test_name} COMMAND alloc_warden_memory_probe_tests ${test_name})
+            set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
+    elseif(APPLE)
+        add_executable(alloc_warden_apple_memory_probe_tests tests/apple_memory_probe_tests.cpp)
+        target_link_libraries(alloc_warden_apple_memory_probe_tests PRIVATE AllocWarden::Runtime)
+        foreach(test_name IN ITEMS apple_probe_basic apple_probe_detailed
+                apple_probe_pressure apple_probe_concurrent)
+            add_test(NAME ${test_name} COMMAND alloc_warden_apple_memory_probe_tests ${test_name})
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
         endforeach()
     endif()

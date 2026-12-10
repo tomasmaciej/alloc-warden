@@ -541,7 +541,7 @@ bool decode_observation(const jlong* input, aw_memory_observation& output) noexc
         !decode_optional(input[11], input[12], output.available)) {
         return false;
     }
-    if (input[13] < AW_RESIDENT_UNAVAILABLE || input[13] > AW_RESIDENT_SMAPS_ROLLUP ||
+    if (input[13] < AW_RESIDENT_UNAVAILABLE || input[13] > AW_RESIDENT_MACH_TASK_INFO ||
         (input[14] != AW_MEMORY_BASIC && input[14] != AW_MEMORY_DETAILED)) {
         return false;
     }
