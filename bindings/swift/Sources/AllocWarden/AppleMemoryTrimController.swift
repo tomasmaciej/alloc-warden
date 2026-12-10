@@ -1,11 +1,13 @@
 import Foundation
 
-public enum AppleMemoryEvent: Sendable, Equatable, Hashable {
+/// High-level memory lifecycle events handled by `AppleMemoryTrimController`.
+public enum AppleMemoryEvent: CaseIterable, Sendable, Equatable, Hashable {
     case warning
     case critical
     case background
 }
 
+/// Policy configuring how `AppleMemoryTrimController` reacts to memory and lifecycle events.
 public struct AppleMemoryPolicy: Sendable, Equatable, Hashable {
     public let refreshPressureOnWarning: Bool
     public let refreshPressureOnCritical: Bool
@@ -39,17 +41,34 @@ public struct AppleMemoryPolicy: Sendable, Equatable, Hashable {
     }
 }
 
+/// Diagnostic summary returned after processing an `AppleMemoryEvent`.
 public struct AppleMemoryReport: Sendable, Equatable, Hashable {
     public let event: AppleMemoryEvent
     public let pressureResult: PressureResult?
     public let idleEvictedCount: UInt64
     public let budgetAdjusted: Bool
 
+    public init(
+        event: AppleMemoryEvent,
+        pressureResult: PressureResult?,
+        idleEvictedCount: UInt64,
+        budgetAdjusted: Bool
+    ) {
+        self.event = event
+        self.pressureResult = pressureResult
+        self.idleEvictedCount = idleEvictedCount
+        self.budgetAdjusted = budgetAdjusted
+    }
+
     public var totalEvictedCount: UInt64 {
-        (pressureResult?.evictedCount ?? 0) + idleEvictedCount
+        let (sum, overflow) = (pressureResult?.evictedCount ?? 0)
+            .addingReportingOverflow(idleEvictedCount)
+        return overflow ? UInt64.max : sum
     }
 }
 
+/// Coordinates memory pressure refreshes, idle evictions, and background/foreground budget
+/// transitions for a `ResourceManager` on Apple platforms.
 public final class AppleMemoryTrimController: @unchecked Sendable {
     private let manager: ResourceManager
     private let probe: MemoryProbe?
@@ -57,6 +76,7 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
     private let stateLock = NSLock()
     private var foregroundBudgetBytes: UInt64?
     private var isBackgrounded: Bool = false
+    private var transitionEpoch: UInt64 = 0
 
     public init(
         manager: ResourceManager,
@@ -72,21 +92,24 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
     public func onMemoryEvent(_ event: AppleMemoryEvent) throws -> AppleMemoryReport {
         let shouldRefresh: Bool
         let shouldTrimConfig: Bool
-        let shouldAdjustBudget: Bool
+        let backgroundEpoch: UInt64?
 
         switch event {
         case .warning:
             shouldRefresh = policy.refreshPressureOnWarning
             shouldTrimConfig = policy.trimIdleOnWarning
-            shouldAdjustBudget = false
+            backgroundEpoch = nil
         case .critical:
             shouldRefresh = policy.refreshPressureOnCritical
             shouldTrimConfig = policy.trimIdleOnCritical
-            shouldAdjustBudget = false
+            backgroundEpoch = nil
         case .background:
             shouldRefresh = policy.refreshPressureOnBackground
             shouldTrimConfig = policy.trimIdleOnBackground
-            shouldAdjustBudget = true
+            stateLock.lock()
+            transitionEpoch &+= 1
+            backgroundEpoch = transitionEpoch
+            stateLock.unlock()
         }
 
         let pressureResult: PressureResult?
@@ -111,7 +134,12 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
             idleEvicted = 0
         }
 
-        let budgetAdjusted = shouldAdjustBudget ? try applyBackgroundBudgetIfConfigured() : false
+        let budgetAdjusted: Bool
+        if let bgEpoch = backgroundEpoch {
+            budgetAdjusted = try applyBackgroundBudgetIfConfigured(expectedEpoch: bgEpoch)
+        } else {
+            budgetAdjusted = false
+        }
 
         return AppleMemoryReport(
             event: event,
@@ -136,12 +164,19 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
         try onMemoryEvent(.background)
     }
 
+    /// Restores the saved foreground budget if the app previously lowered it on backgrounding.
+    ///
+    /// Invalidates any in-flight background transition so a stale background trim cannot
+    /// subsequently lower the budget after returning to the foreground.
     @discardableResult
     public func onAppForegrounded() throws -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
 
+        transitionEpoch &+= 1
+
         guard let saved = foregroundBudgetBytes else {
+            isBackgrounded = false
             return false
         }
         let currentBudget = try manager.memory().budgetBytes
@@ -160,12 +195,17 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
         }
     }
 
-    private func applyBackgroundBudgetIfConfigured() throws -> Bool {
+    private func applyBackgroundBudgetIfConfigured(expectedEpoch: UInt64) throws -> Bool {
         guard let targetBudget = policy.backgroundBudgetBytes else {
             return false
         }
         stateLock.lock()
         defer { stateLock.unlock() }
+
+        // If onAppForegrounded() (or a newer background transition) ran while trimming, skip.
+        guard transitionEpoch == expectedEpoch else {
+            return false
+        }
 
         let currentBudget = try manager.memory().budgetBytes
         if targetBudget >= currentBudget {

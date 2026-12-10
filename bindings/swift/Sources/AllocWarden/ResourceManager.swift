@@ -84,79 +84,109 @@ private func cResourceDestroy(
 
 internal final class ResourceManagerRetention: @unchecked Sendable {
     private let lock = NSLock()
-    private var boxes: [AnyResourceLifecycleBox] = []
+    private var boxes: [ObjectIdentifier: AnyResourceLifecycleBox] = [:]
 
-    func append(_ box: AnyResourceLifecycleBox) {
+    func insert(_ box: AnyResourceLifecycleBox) {
         lock.lock()
-        boxes.append(box)
+        boxes[ObjectIdentifier(box)] = box
         lock.unlock()
     }
 
     func remove(_ box: AnyResourceLifecycleBox) {
         lock.lock()
-        if let idx = boxes.firstIndex(where: { $0 === box }) {
-            boxes.remove(at: idx)
-        }
+        boxes.removeValue(forKey: ObjectIdentifier(box))
         lock.unlock()
     }
 }
 
+private final class LeaseCacheBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+
+    init(_ initialValue: T? = nil) {
+        self.value = initialValue
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: T) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        value = nil
+    }
+}
+
+/// Exclusive active lease keeping a loaded resource pinned in memory.
+///
+/// Leases may outlive `ResourceManager.close()`. Call `close()` deterministically when finished;
+/// `deinit` also closes the lease and guarantees the cached Swift reference is released before
+/// `aw_lease_destroy` runs.
 public final class ResourceLease<T: Sendable>: @unchecked Sendable {
     private let handle: NativeHandle
-    private let cacheLock = NSLock()
-    private var cachedValue: T?
+    private let cache: LeaseCacheBox<T>
 
-    internal init(handle: NativeHandle, initialValue: T? = nil) {
+    internal init(handle: NativeHandle, cache: LeaseCacheBox<T>) {
         self.handle = handle
-        self.cachedValue = initialValue
+        self.cache = cache
     }
 
     public var isClosed: Bool {
         handle.isClosed
     }
 
+    /// Returns the leased resource value, or throws `.handleClosed` if already closed.
     public func get() throws -> T {
         try handle.use { leasePtr in
-            cacheLock.lock()
-            if let existing = cachedValue {
-                cacheLock.unlock()
+            if let existing = cache.get() {
                 return existing
             }
-            cacheLock.unlock()
-
-            var rawPtr: UnsafeMutableRawPointer?
-            let status = aw_lease_get(leasePtr, &rawPtr)
-            try checkStatus(status, operation: "leaseGet")
-            guard let ptr = rawPtr else {
-                throw AllocWardenError.status(.internalError, operation: "leaseGet")
-            }
-            let erased = Unmanaged<AnyResourceValueBox>.fromOpaque(ptr).takeUnretainedValue()
-            guard let typed = erased as? TypedResourceValueBox<T> else {
-                throw AllocWardenError.typeMismatch(
-                    expected: String(describing: T.self),
-                    actual: erased.valueTypeName
-                )
-            }
-            cacheLock.lock()
-            cachedValue = typed.value
-            cacheLock.unlock()
-            return typed.value
+            let value: T = try extractLeasedResource(leasePtr)
+            cache.set(value)
+            return value
         }
     }
 
     public func close() {
-        cacheLock.lock()
-        cachedValue = nil
-        cacheLock.unlock()
-        defer {
-            cacheLock.lock()
-            cachedValue = nil
-            cacheLock.unlock()
-        }
         handle.close()
+    }
+
+    deinit {
+        close()
     }
 }
 
+private func extractLeasedResource<T: Sendable>(_ leasePtr: OpaquePointer) throws -> T {
+    var rawPtr: UnsafeMutableRawPointer?
+    let status = aw_lease_get(leasePtr, &rawPtr)
+    try checkStatus(status, operation: "leaseGet")
+    guard let ptr = rawPtr else {
+        throw AllocWardenError.status(.internalError, operation: "leaseGet")
+    }
+    let erased = Unmanaged<AnyResourceValueBox>.fromOpaque(ptr).takeUnretainedValue()
+    guard let typed = erased as? TypedResourceValueBox<T> else {
+        throw AllocWardenError.typeMismatch(
+            expected: String(describing: T.self),
+            actual: erased.valueTypeName
+        )
+    }
+    return typed.value
+}
+
+/// Thread-safe logical memory governor and resource lifecycle manager.
+///
+/// All methods on a live `ResourceManager` are safe to call concurrently. `close()` is
+/// idempotent, waits for in-flight calls to complete, and defers native destruction safely if
+/// invoked re-entrantly from inside a `load` or `destroy` callback.
 public final class ResourceManager: @unchecked Sendable {
     private let handle: NativeHandle
     internal let retention: ResourceManagerRetention
@@ -170,6 +200,10 @@ public final class ResourceManager: @unchecked Sendable {
         handle.isClosed
     }
 
+    /// Registers a resource specification and lifecycle callbacks under a unique identifier.
+    ///
+    /// Registered specifications stay associated with the manager for its lifetime; avoid
+    /// capturing short-lived UI objects strongly inside `load` or `destroy`.
     public func register<T: Sendable>(
         id: String,
         estimate: MemoryEstimate,
@@ -178,32 +212,29 @@ public final class ResourceManager: @unchecked Sendable {
     ) throws {
         try validateResourceID(id)
         let box: AnyResourceLifecycleBox = TypedResourceLifecycleBox(load: load, destroy: destroy)
-        retention.append(box)
+        retention.insert(box)
         let rawContext = Unmanaged.passUnretained(box).toOpaque()
 
         do {
             let status: aw_status = try handle.use { managerPtr in
                 id.withCString { cId in
-                    var spec = aw_resource_spec(
-                        id: cId,
-                        memory: estimate.cValue,
-                        load: cResourceLoad,
-                        destroy: cResourceDestroy,
-                        context: rawContext
-                    )
+                    var spec = aw_resource_spec()
+                    spec.id = cId
+                    spec.memory = estimate.cValue
+                    spec.load = cResourceLoad
+                    spec.destroy = cResourceDestroy
+                    spec.context = rawContext
                     return aw_manager_register(managerPtr, &spec)
                 }
             }
-            if status != Int32(AW_OK) {
-                retention.remove(box)
-                try checkStatus(status, operation: "register('\(id)')")
-            }
+            try checkStatus(status, operation: "register('\(id)')")
         } catch {
             retention.remove(box)
             throw error
         }
     }
 
+    /// Acquires an exclusive `ResourceLease`, loading the resource on demand if needed.
     public func acquire<T: Sendable>(
         id: String,
         as type: T.Type = T.self
@@ -219,22 +250,30 @@ public final class ResourceManager: @unchecked Sendable {
         guard let leasePtr = rawLease else {
             throw AllocWardenError.status(.internalError, operation: "acquire('\(id)')")
         }
+
         let sharedRetention = retention
+        let initialValue: T
+        do {
+            // Validate and extract once before constructing the lease so mismatched types
+            // never leak a native aw_lease.
+            initialValue = try extractLeasedResource(leasePtr)
+        } catch {
+            aw_lease_destroy(leasePtr)
+            withExtendedLifetime(sharedRetention) {}
+            throw error
+        }
+
+        let cacheBox = LeaseCacheBox<T>(initialValue)
         let leaseHandle = NativeHandle(rawHandle: leasePtr, name: "ResourceLease('\(id)')") { raw in
+            // Release cached Swift value strictly before native destroy can run.
+            cacheBox.clear()
             aw_lease_destroy(raw)
             withExtendedLifetime(sharedRetention) {}
         }
-        let lease = ResourceLease<T>(handle: leaseHandle)
-        do {
-            // Validate type eagerly so mismatched acquires never leak a live native lease.
-            _ = try lease.get()
-            return lease
-        } catch {
-            lease.close()
-            throw error
-        }
+        return ResourceLease<T>(handle: leaseHandle, cache: cacheBox)
     }
 
+    /// Acquires a lease, executes `body`, and deterministically closes the lease afterwards.
     public func withLease<T: Sendable, R>(
         id: String,
         as type: T.Type = T.self,
@@ -245,6 +284,7 @@ public final class ResourceManager: @unchecked Sendable {
         return try body(try lease.get())
     }
 
+    /// Unloads an idle (`ready`) resource and releases its resident memory reservation.
     public func unload(id: String) throws {
         try validateResourceID(id)
         let status: aw_status = try handle.use { managerPtr in
@@ -255,6 +295,7 @@ public final class ResourceManager: @unchecked Sendable {
         try checkStatus(status, operation: "unload('\(id)')")
     }
 
+    /// Queries the current lifecycle state of a registered resource.
     public func state(id: String) throws -> ResourceState {
         try validateResourceID(id)
         var rawState: aw_resource_state = 0
@@ -267,6 +308,7 @@ public final class ResourceManager: @unchecked Sendable {
         return try ResourceState.fromNative(rawState)
     }
 
+    /// Returns the active memory estimate for a registered resource.
     public func estimate(id: String) throws -> MemoryEstimate {
         try validateResourceID(id)
         var rawEstimate = aw_memory_estimate()
@@ -279,6 +321,7 @@ public final class ResourceManager: @unchecked Sendable {
         return try MemoryEstimate(cValue: rawEstimate)
     }
 
+    /// Monotonically raises an unloaded resource's memory estimate to at least `minimum`.
     public func raiseEstimate(id: String, minimum: MemoryEstimate) throws {
         try validateResourceID(id)
         let status: aw_status = try handle.use { managerPtr in
@@ -289,6 +332,7 @@ public final class ResourceManager: @unchecked Sendable {
         try checkStatus(status, operation: "raiseEstimate('\(id)')")
     }
 
+    /// Returns the current logical memory budget, reserved, and available byte counts.
     public func memory() throws -> MemorySnapshot {
         var rawSnapshot = aw_memory_snapshot()
         let status = try handle.use { managerPtr in
@@ -298,6 +342,7 @@ public final class ResourceManager: @unchecked Sendable {
         return MemorySnapshot(cValue: rawSnapshot)
     }
 
+    /// Adjusts the logical memory budget; fails with `.budgetExceeded` if below reserved bytes.
     public func setBudget(_ budgetBytes: UInt64) throws {
         let status = try handle.use { managerPtr in
             aw_manager_set_budget(managerPtr, budgetBytes)
@@ -305,6 +350,7 @@ public final class ResourceManager: @unchecked Sendable {
         try checkStatus(status, operation: "setBudget")
     }
 
+    /// Atomically evicts all currently idle (`ready`) resources in a single batch.
     @discardableResult
     public func trimIdle() throws -> UInt64 {
         var evicted: UInt64 = 0
@@ -315,15 +361,18 @@ public final class ResourceManager: @unchecked Sendable {
         return evicted
     }
 
+    /// Returns the current admission headroom limit and optimistic revision counter.
     public func admission() throws -> AdmissionSnapshot {
         var rawSnapshot = aw_admission_snapshot()
         let status = try handle.use { managerPtr in
             aw_manager_get_admission(managerPtr, &rawSnapshot)
         }
         try checkStatus(status, operation: "admission")
-        return AdmissionSnapshot(cValue: rawSnapshot)
+        return try AdmissionSnapshot(cValue: rawSnapshot)
     }
 
+    /// Conditionally updates admission headroom when the manager's revision still equals
+    /// `expectedRevision`.
     public func updateAdmission(
         expectedRevision: UInt64,
         headroomBytes: UInt64?
@@ -338,9 +387,11 @@ public final class ResourceManager: @unchecked Sendable {
             )
         }
         try checkStatus(status, operation: "updateAdmission")
-        return AdmissionSnapshot(cValue: rawSnapshot)
+        return try AdmissionSnapshot(cValue: rawSnapshot)
     }
 
+    /// Polls `probe` and updates admission headroom (and optionally trims idle resources on
+    /// `.critical` pressure).
     public func refreshPressure(
         probe: MemoryProbe,
         options: PressureOptions = .default
@@ -353,9 +404,11 @@ public final class ResourceManager: @unchecked Sendable {
             }
         }
         try checkStatus(status, operation: "refreshPressure")
-        return PressureResult(cValue: rawResult)
+        return try PressureResult(cValue: rawResult)
     }
 
+    /// Creates a `TaskScheduler` backed by this manager. The scheduler may safely outlive
+    /// `ResourceManager.close()`.
     public func createScheduler(options: SchedulerOptions = .default) throws -> TaskScheduler {
         var cOptions = options.cValue
         var rawScheduler: OpaquePointer?

@@ -1,6 +1,11 @@
 import CAllocWarden
 import Foundation
 
+/// Best-effort system memory probe backed by Mach `task_info` / `os_proc_available_memory`
+/// on Apple platforms and `/proc` on Linux/Android.
+///
+/// Calls to `sample(detail:)` are thread-safe. Calling `close()` is idempotent and waits for
+/// any in-flight samples to finish before releasing the native probe.
 public final class MemoryProbe: @unchecked Sendable {
     private let handle: NativeHandle
 
@@ -18,7 +23,7 @@ public final class MemoryProbe: @unchecked Sendable {
             aw_memory_probe_sample(probePtr, detail.rawValue, &rawObs)
         }
         try checkStatus(status, operation: "sampleMemory")
-        return MemoryObservation(cValue: rawObs)
+        return try MemoryObservation(cValue: rawObs)
     }
 
     internal func withNativeHandle<R>(_ body: (OpaquePointer) throws -> R) throws -> R {
@@ -30,11 +35,14 @@ public final class MemoryProbe: @unchecked Sendable {
     }
 }
 
+/// Top-level factory and calibration namespace for AllocWarden.
 public enum AllocWarden {
+    /// Compiled C ABI version (`AW_ABI_VERSION`).
     public static var abiVersion: UInt32 {
         aw_abi_version()
     }
 
+    /// Creates a new logical-memory `ResourceManager` with the given budget in bytes.
     public static func createManager(
         budgetBytes: UInt64,
         policy: EvictionPolicy = .leastRecentlyUsed
@@ -54,6 +62,8 @@ public enum AllocWarden {
         return ResourceManager(handle: handle, retention: retention)
     }
 
+    /// Creates a platform-native `MemoryProbe`, or throws `.status(.unsupported, ...)` on
+    /// platforms without a system memory probe backend.
     public static func createMemoryProbe() throws -> MemoryProbe {
         var rawProbe: OpaquePointer?
         let status = aw_memory_probe_create(&rawProbe)
@@ -67,6 +77,7 @@ public enum AllocWarden {
         return MemoryProbe(handle: handle)
     }
 
+    /// Derives observed and safety-padded `MemoryEstimate` values from sampled observations.
     public static func calibrateMemory(
         run: CalibrationRun,
         floor: MemoryEstimate = .zero,
@@ -79,14 +90,13 @@ public enum AllocWarden {
 
         let status: aw_status = cLoading.withUnsafeBufferPointer { loadBuf in
             cWorking.withUnsafeBufferPointer { workBuf in
-                var cRun = aw_calibration_run(
-                    baseline: run.baseline.cValue,
-                    loading: loadBuf.baseAddress,
-                    loading_count: UInt64(loadBuf.count),
-                    resident: run.resident.cValue,
-                    working: workBuf.baseAddress,
-                    working_count: UInt64(workBuf.count)
-                )
+                var cRun = aw_calibration_run()
+                cRun.baseline = run.baseline.cValue
+                cRun.loading = loadBuf.isEmpty ? nil : loadBuf.baseAddress
+                cRun.loading_count = UInt64(loadBuf.count)
+                cRun.resident = run.resident.cValue
+                cRun.working = workBuf.isEmpty ? nil : workBuf.baseAddress
+                cRun.working_count = UInt64(workBuf.count)
                 return aw_calibrate_memory(&cRun, floor.cValue, &cOptions, &cResult)
             }
         }

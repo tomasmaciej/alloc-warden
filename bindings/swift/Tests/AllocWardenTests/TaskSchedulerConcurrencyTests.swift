@@ -4,74 +4,6 @@ import XCTest
 
 @testable import AllocWarden
 
-private final class FakeEngine: @unchecked Sendable {
-    let label: String
-    init(_ label: String) {
-        self.label = label
-    }
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Bool = false
-
-    func set(_ newValue: Bool) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-
-    var current: Bool {
-        lock.lock()
-        let v = value
-        lock.unlock()
-        return v
-    }
-}
-
-private final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int = 0
-
-    @discardableResult
-    func increment() -> Int {
-        lock.lock()
-        value += 1
-        let v = value
-        lock.unlock()
-        return v
-    }
-
-    var current: Int {
-        lock.lock()
-        let v = value
-        lock.unlock()
-        return v
-    }
-}
-
-private final class LockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: T
-
-    init(_ value: T) {
-        self.value = value
-    }
-
-    func set(_ newValue: T) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-
-    func get() -> T {
-        lock.lock()
-        let v = value
-        lock.unlock()
-        return v
-    }
-}
-
 final class TaskSchedulerConcurrencyTests: XCTestCase {
     func testAsyncExecuteRunsTaskAndReturnsTypedValue() async throws {
         let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
@@ -97,14 +29,11 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             return "generated-by-\(engine.label)"
         }
 
-        if case let .completed(value) = outcome {
-            XCTAssertEqual(value, "generated-by-gemma")
-        } else {
-            XCTFail("Expected .completed, got \(outcome)")
-        }
+        XCTAssertEqual(outcome.value, "generated-by-gemma")
+        XCTAssertEqual(try outcome.get(), "generated-by-gemma")
     }
 
-    func testTaskCancellationPropagatesViaNativeStopCallback() async throws {
+    func testTaskCancellationPropagatesViaNativeStopCallbackAndThrowsCancellationError() async throws {
         let started = DispatchSemaphore(value: 0)
         let stopFired = DispatchSemaphore(value: 0)
         let sawStop = LockedFlag()
@@ -131,7 +60,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                 }
                 defer { reg.close() }
                 started.signal()
-                _ = stopFired.wait(timeout: .now() + 5)
+                XCTAssertEqual(stopFired.wait(timeout: .now() + 5), .success)
                 XCTAssertTrue(try stop.isStopRequested)
                 return "should-be-cancelled"
             }
@@ -139,10 +68,11 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
 
         XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
         swiftTask.cancel()
-        let outcome = try await swiftTask.value
-        guard case .cancelled = outcome else {
-            XCTFail("Expected .cancelled, got \(outcome)")
-            return
+        do {
+            let outcome = try await swiftTask.value
+            XCTFail("Expected CancellationError, got \(outcome)")
+        } catch is CancellationError {
+            // Expected unified cancellation semantics.
         }
         XCTAssertTrue(sawStop.current)
     }
@@ -209,12 +139,8 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                     ) { _, _ in
                         i
                     }
-                    if case let .completed(value) = outcome {
-                        XCTAssertEqual(value, i)
-                        return 1
-                    }
-                    XCTFail("Unexpected outcome: \(outcome)")
-                    return 0
+                    XCTAssertEqual(try outcome.get(), i)
+                    return 1
                 }
             }
             var total = 0
@@ -257,8 +183,10 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         } else {
             XCTFail("Expected .failed, got \(outcome1)")
         }
+        XCTAssertThrowsError(try outcome1.get()) { error in
+            XCTAssertEqual(error as? CustomError, CustomError(code: 42))
+        }
 
-        // Even if someone constructs .status(.ok, ...) directly and throws it, it must map to .failed.
         let outcome2: TaskOutcome<String> = try await scheduler.execute(
             resourceID: "llm",
             as: FakeEngine.self
@@ -272,26 +200,119 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         }
     }
 
-    func testUnknownResourceProducesResourceUnavailable() async throws {
+    func testUnknownResourceQueueFullAndTypeMismatchOutcomes() async throws {
         let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         defer { manager.close() }
+        try manager.register(
+            id: "llm",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { FakeEngine("typed") },
+            destroy: { _ in }
+        )
+
+        let scheduler = try manager.createScheduler(
+            options: try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 1)
+        )
+        defer { scheduler.close() }
+
+        // 1. Unknown resource -> .resourceUnavailable(.unknownResource)
+        let missing: TaskOutcome<Int> = try await scheduler.execute(
+            resourceID: "missing",
+            as: FakeEngine.self
+        ) { _, _ in 1 }
+        if case let .resourceUnavailable(status) = missing {
+            XCTAssertEqual(status, .unknownResource)
+        } else {
+            XCTFail("Expected .resourceUnavailable(.unknownResource), got \(missing)")
+        }
+
+        // 2. Type mismatch in execute -> .failed with .typeMismatch cause
+        let mismatch: TaskOutcome<Int> = try await scheduler.execute(
+            resourceID: "llm",
+            as: String.self
+        ) { _, _ in 1 }
+        if case let .failed(status, cause) = mismatch {
+            XCTAssertEqual(status, .internalError)
+            guard case .typeMismatch = cause as? AllocWardenError else {
+                XCTFail("Expected .typeMismatch cause, got \(String(describing: cause))")
+                return
+            }
+        } else {
+            XCTFail("Expected .failed, got \(mismatch)")
+        }
+
+        // 3. QueueFull when worker is busy and pending queue (size 1) is full
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        let blocker = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in
+            blockerStarted.signal()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+            return 1
+        }
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+
+        let queued = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in 2 }
+        let overflowed = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in 3 }
+        let overflowOutcome = await overflowed.value()
+        guard case .queueFull = overflowOutcome else {
+            XCTFail("Expected .queueFull, got \(overflowOutcome)")
+            releaseBlocker.signal()
+            return
+        }
+        overflowed.close()
+
+        releaseBlocker.signal()
+        XCTAssertEqual(try await blocker.value().get(), 1)
+        XCTAssertEqual(try await queued.value().get(), 2)
+        blocker.close()
+        queued.close()
+    }
+
+    func testScheduledTaskPollAwaitBlockingTimeoutAndCancel() throws {
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+        try manager.register(
+            id: "llm",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { FakeEngine("poll") }
+        )
+
         let scheduler = try manager.createScheduler(
             options: try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 8)
         )
         defer { scheduler.close() }
 
-        let outcome: TaskOutcome<Int> = try await scheduler.execute(
-            resourceID: "missing",
-            as: FakeEngine.self
-        ) { _, _ in 1 }
-        if case let .resourceUnavailable(status) = outcome {
-            XCTAssertEqual(status, .notFound)
-        } else {
-            XCTFail("Expected .resourceUnavailable(.notFound), got \(outcome)")
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let running = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+            return 7
         }
+        defer { running.close() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+
+        XCTAssertNil(try running.poll())
+        XCTAssertNil(try running.awaitBlocking(timeoutMs: 10))
+
+        let pending = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in 8 }
+        defer { pending.close() }
+        XCTAssertTrue(try pending.cancel())
+        XCTAssertFalse(try pending.cancel())
+        let cancelledOutcome = try pending.awaitBlocking()
+        guard case .cancelled = cancelledOutcome else {
+            XCTFail("Expected .cancelled, got \(String(describing: cancelledOutcome))")
+            release.signal()
+            return
+        }
+
+        release.signal()
+        let doneOutcome = try running.awaitBlocking()
+        XCTAssertEqual(doneOutcome?.value, 7)
+        XCTAssertFalse(try running.cancel())
     }
 
-    func testStopTokenRegisterCallbackRacingWithInvalidateNeverLeaksOrHangs() async throws {
+    func testStopTokenInvalidateWaitsForConcurrentRegistrationCloseAndReentrantClose() async throws {
         let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         defer { manager.close() }
         try manager.register(
@@ -306,26 +327,17 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         defer { scheduler.close() }
 
+        // 1. Concurrent reg.close() racing with token.invalidate() across 40 iterations (TSan gate)
         for _ in 0..<40 {
-            let tokenReady = DispatchSemaphore(value: 0)
-            let allowExit = DispatchSemaphore(value: 0)
+            let regReady = DispatchSemaphore(value: 0)
             let racerDone = DispatchSemaphore(value: 0)
+            let sharedReg = LockedBox<StopCallbackRegistration?>(nil)
             let sharedToken = LockedBox<StopToken?>(nil)
 
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { racerDone.signal() }
-                guard tokenReady.wait(timeout: .now() + 5) == .success else { return }
-                allowExit.signal()
-                if let token = sharedToken.get() {
-                    for _ in 0..<10 {
-                        do {
-                            let reg = try token.registerCallback {}
-                            reg.close()
-                        } catch {
-                            return
-                        }
-                    }
-                }
+                guard regReady.wait(timeout: .now() + 5) == .success else { return }
+                sharedReg.get()?.close()
             }
 
             let outcome: TaskOutcome<Int> = try await scheduler.execute(
@@ -333,19 +345,47 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                 as: FakeEngine.self
             ) { _, stop in
                 sharedToken.set(stop)
-                tokenReady.signal()
-                _ = allowExit.wait(timeout: .now() + 5)
+                let reg = try stop.registerCallback {}
+                sharedReg.set(reg)
+                regReady.signal()
                 return 1
             }
             XCTAssertEqual(racerDone.wait(timeout: .now() + 5), .success)
-            guard case .completed(1) = outcome else {
-                XCTFail("Expected .completed(1), got \(outcome)")
-                return
-            }
+            XCTAssertEqual(outcome.value, 1)
+
+            // Post-callback StopToken access must throw .stopTokenInvalidated
             if let token = sharedToken.get() {
-                XCTAssertThrowsError(try token.registerCallback {})
+                XCTAssertThrowsError(try token.isStopRequested) { error in
+                    XCTAssertEqual(error as? AllocWardenError, .stopTokenInvalidated)
+                }
+                XCTAssertThrowsError(try token.registerCallback {}) { error in
+                    XCTAssertEqual(error as? AllocWardenError, .stopTokenInvalidated)
+                }
             }
         }
+
+        // 2. Re-entrant reg.close() invoked from inside onStop() must NOT self-deadlock.
+        let started = DispatchSemaphore(value: 0)
+        let callbackDone = DispatchSemaphore(value: 0)
+        let regBox = LockedBox<StopCallbackRegistration?>(nil)
+        let task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, stop in
+            let reg = try stop.registerCallback {
+                regBox.get()?.close()
+                callbackDone.signal()
+            }
+            regBox.set(reg)
+            started.signal()
+            XCTAssertEqual(callbackDone.wait(timeout: .now() + 5), .success)
+            return 0
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(try task.cancel())
+        let cancelOutcome = await task.value()
+        guard case .cancelled = cancelOutcome else {
+            XCTFail("Expected .cancelled, got \(cancelOutcome)")
+            return
+        }
+        task.close()
     }
 
     func testSchedulerCloseDoesNotDeadlockWhenWorkerTouchesScheduler() throws {
@@ -368,7 +408,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         let task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, stop in
             started.signal()
-            _ = allowTouch.wait(timeout: .now() + 5)
+            XCTAssertEqual(allowTouch.wait(timeout: .now() + 5), .success)
             let deadline = Date().addingTimeInterval(5)
             while !scheduler.isClosed && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.001)
@@ -395,8 +435,16 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         task.close()
     }
 
-    func testSchedulerCanOutliveManagerCloseAndRejectedTasksDoNotLeak() throws {
+    func testSchedulerCanOutliveManagerCloseAndReleasesClosureAfterCompletion() throws {
         let destroys = LockedCounter()
+        let capturedDeinit = LockedCounter()
+
+        final class CapturedPayload: @unchecked Sendable {
+            let counter: LockedCounter
+            init(_ counter: LockedCounter) { self.counter = counter }
+            deinit { counter.increment() }
+        }
+
         let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         try manager.register(
             id: "llm",
@@ -410,15 +458,18 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         manager.close()
 
-        let task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { engine, _ in
-            engine.label
+        let task: ScheduledTask<String>
+        do {
+            let payload = CapturedPayload(capturedDeinit)
+            task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { engine, _ in
+                _ = payload
+                return engine.label
+            }
         }
         let outcome = try task.awaitBlocking()
-        if case let .completed(label) = outcome {
-            XCTAssertEqual(label, "outlive")
-        } else {
-            XCTFail("Expected .completed, got \(String(describing: outcome))")
-        }
+        XCTAssertEqual(outcome?.value, "outlive")
+        // CRIT-03 regression: captured closure payload must be released even while task handle lives.
+        XCTAssertEqual(capturedDeinit.current, 1)
         task.close()
 
         try scheduler.requestStop()

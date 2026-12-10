@@ -5,34 +5,6 @@ import XCTest
 
 @testable import AllocWarden
 
-private final class DummyModel: @unchecked Sendable {
-    let name: String
-    init(_ name: String) {
-        self.name = name
-    }
-}
-
-private final class AtomicCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int = 0
-
-    @discardableResult
-    func increment() -> Int {
-        lock.lock()
-        value += 1
-        let current = value
-        lock.unlock()
-        return current
-    }
-
-    var current: Int {
-        lock.lock()
-        let current = value
-        lock.unlock()
-        return current
-    }
-}
-
 final class AllocWardenSwiftTests: XCTestCase {
     private func pssObservation(
         sampledAtNs: Int64,
@@ -46,16 +18,99 @@ final class AllocWardenSwiftTests: XCTestCase {
         )
     }
 
-    func testAbiConstantsAndMemoryProbeWork() throws {
+    func testFullCAbiEnumParityMatrix() {
         XCTAssertEqual(AllocWarden.abiVersion, UInt32(AW_ABI_VERSION))
+
+        // All 13 AllocWardenStatus codes
+        XCTAssertEqual(AllocWardenStatus.allCases.count, 13)
         XCTAssertEqual(AllocWardenStatus.ok.rawValue, Int32(AW_OK))
         XCTAssertEqual(AllocWardenStatus.invalidArgument.rawValue, Int32(AW_INVALID_ARGUMENT))
+        XCTAssertEqual(AllocWardenStatus.unknownResource.rawValue, Int32(AW_UNKNOWN_RESOURCE))
         XCTAssertEqual(AllocWardenStatus.busy.rawValue, Int32(AW_BUSY))
         XCTAssertEqual(AllocWardenStatus.budgetExceeded.rawValue, Int32(AW_BUDGET_EXCEEDED))
+        XCTAssertEqual(AllocWardenStatus.loadFailed.rawValue, Int32(AW_LOAD_FAILED))
         XCTAssertEqual(AllocWardenStatus.memoryPressure.rawValue, Int32(AW_MEMORY_PRESSURE))
+        XCTAssertEqual(AllocWardenStatus.alreadyRegistered.rawValue, Int32(AW_ALREADY_REGISTERED))
+        XCTAssertEqual(AllocWardenStatus.outOfMemory.rawValue, Int32(AW_OUT_OF_MEMORY))
+        XCTAssertEqual(AllocWardenStatus.internalError.rawValue, Int32(AW_INTERNAL_ERROR))
+        XCTAssertEqual(AllocWardenStatus.timeout.rawValue, Int32(AW_TIMEOUT))
+        XCTAssertEqual(AllocWardenStatus.unsupported.rawValue, Int32(AW_UNSUPPORTED))
         XCTAssertEqual(AllocWardenStatus.estimateRejected.rawValue, Int32(AW_ESTIMATE_REJECTED))
+
+        // EvictionPolicy
+        XCTAssertEqual(EvictionPolicy.manual.rawValue, Int32(AW_EVICTION_MANUAL))
+        XCTAssertEqual(EvictionPolicy.leastRecentlyUsed.rawValue, Int32(AW_EVICTION_LRU))
+
+        // ResourceState
+        XCTAssertEqual(ResourceState.unloaded.rawValue, Int32(AW_RESOURCE_UNLOADED))
+        XCTAssertEqual(ResourceState.ready.rawValue, Int32(AW_RESOURCE_READY))
+        XCTAssertEqual(ResourceState.inUse.rawValue, Int32(AW_RESOURCE_IN_USE))
+        XCTAssertEqual(ResourceState.loading.rawValue, Int32(AW_RESOURCE_LOADING))
+        XCTAssertEqual(ResourceState.unloading.rawValue, Int32(AW_RESOURCE_UNLOADING))
+
+        // MemoryDetail
+        XCTAssertEqual(MemoryDetail.basic.rawValue, Int32(AW_MEMORY_BASIC))
+        XCTAssertEqual(MemoryDetail.detailed.rawValue, Int32(AW_MEMORY_DETAILED))
+
+        // ResidentMemorySource
+        XCTAssertEqual(ResidentMemorySource.unavailable.rawValue, Int32(AW_RESIDENT_UNAVAILABLE))
+        XCTAssertEqual(
+            ResidentMemorySource.processStatus.rawValue,
+            Int32(AW_RESIDENT_PROCESS_STATUS)
+        )
+        XCTAssertEqual(ResidentMemorySource.smapsRollup.rawValue, Int32(AW_RESIDENT_SMAPS_ROLLUP))
         XCTAssertEqual(ResidentMemorySource.machTaskInfo.rawValue, Int32(AW_RESIDENT_MACH_TASK_INFO))
 
+        // MemoryPressure
+        XCTAssertEqual(MemoryPressure.unknown.rawValue, Int32(AW_PRESSURE_UNKNOWN))
+        XCTAssertEqual(MemoryPressure.normal.rawValue, Int32(AW_PRESSURE_NORMAL))
+        XCTAssertEqual(MemoryPressure.low.rawValue, Int32(AW_PRESSURE_LOW))
+        XCTAssertEqual(MemoryPressure.critical.rawValue, Int32(AW_PRESSURE_CRITICAL))
+
+        // TaskPriority
+        XCTAssertEqual(TaskPriority.low.rawValue, Int32(AW_PRIORITY_LOW))
+        XCTAssertEqual(TaskPriority.normal.rawValue, Int32(AW_PRIORITY_NORMAL))
+        XCTAssertEqual(TaskPriority.high.rawValue, Int32(AW_PRIORITY_HIGH))
+
+        // TaskStatus
+        XCTAssertEqual(TaskStatus.completed.rawValue, Int32(AW_TASK_COMPLETED))
+        XCTAssertEqual(TaskStatus.cancelled.rawValue, Int32(AW_TASK_CANCELLED))
+        XCTAssertEqual(
+            TaskStatus.resourceUnavailable.rawValue,
+            Int32(AW_TASK_RESOURCE_UNAVAILABLE)
+        )
+        XCTAssertEqual(TaskStatus.failed.rawValue, Int32(AW_TASK_FAILED))
+        XCTAssertEqual(TaskStatus.queueFull.rawValue, Int32(AW_TASK_QUEUE_FULL))
+        XCTAssertEqual(TaskStatus.stopped.rawValue, Int32(AW_TASK_STOPPED))
+
+        // CalibrationMetric & CalibrationError
+        XCTAssertEqual(CalibrationMetric.pss.rawValue, Int32(AW_CALIBRATION_PSS))
+        XCTAssertEqual(CalibrationMetric.rss.rawValue, Int32(AW_CALIBRATION_RSS))
+        XCTAssertEqual(CalibrationError.ok.rawValue, Int32(AW_CALIBRATION_OK))
+        XCTAssertEqual(
+            CalibrationError.missingSamples.rawValue,
+            Int32(AW_CALIBRATION_MISSING_SAMPLES)
+        )
+        XCTAssertEqual(
+            CalibrationError.missingMetric.rawValue,
+            Int32(AW_CALIBRATION_MISSING_METRIC)
+        )
+        XCTAssertEqual(
+            CalibrationError.inconsistentSource.rawValue,
+            Int32(AW_CALIBRATION_INCONSISTENT_SOURCE)
+        )
+        XCTAssertEqual(
+            CalibrationError.invalidChronology.rawValue,
+            Int32(AW_CALIBRATION_INVALID_CHRONOLOGY)
+        )
+        XCTAssertEqual(CalibrationError.overflow.rawValue, Int32(AW_CALIBRATION_OVERFLOW))
+        XCTAssertEqual(
+            CalibrationError.invalidMetric.rawValue,
+            Int32(AW_CALIBRATION_INVALID_METRIC)
+        )
+    }
+
+    func testMemoryProbeSamplesBasicAndDetailed() throws {
         let probe = try AllocWarden.createMemoryProbe()
         defer { probe.close() }
 
@@ -70,7 +125,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         let detailed = try probe.sample(detail: .detailed)
         XCTAssertGreaterThan(detailed.sampledAtNs, 0)
         XCTAssertEqual(detailed.detail, .detailed)
-        #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+        #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
         XCTAssertEqual(detailed.residentSource, .machTaskInfo)
         XCTAssertNotNil(detailed.proportionalBytes)
         #endif
@@ -102,8 +157,8 @@ final class AllocWardenSwiftTests: XCTestCase {
     }
 
     func testResourceLifecycleBudgetEstimatesAndLeaseCachingWork() throws {
-        let loads = AtomicCounter()
-        let destroys = AtomicCounter()
+        let loads = LockedCounter()
+        let destroys = LockedCounter()
 
         let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         defer { manager.close() }
@@ -136,7 +191,6 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(loads.current, 1)
         XCTAssertEqual(try manager.state(id: "model-a"), .ready)
 
-        // Second acquire hits Ready cache and lease.get() returns identical object.
         let lease = try manager.acquire(id: "model-a", as: DummyModel.self)
         let first = try lease.get()
         let second = try lease.get()
@@ -159,6 +213,46 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(snap.budgetBytes, 24 * 1024 * 1024)
         XCTAssertEqual(snap.reservedBytes, 0)
         XCTAssertEqual(snap.availableBytes, 24 * 1024 * 1024)
+    }
+
+    func testEvictionPolicyManualVsLruOnBudgetExceeded() throws {
+        let manual = try AllocWarden.createManager(budgetBytes: 2048, policy: .manual)
+        defer { manual.close() }
+        try manual.register(
+            id: "a",
+            estimate: try MemoryEstimate(residentBytes: 1500),
+            load: { DummyModel("a") }
+        )
+        try manual.register(
+            id: "b",
+            estimate: try MemoryEstimate(residentBytes: 1500),
+            load: { DummyModel("b") }
+        )
+        try manual.withLease(id: "a", as: DummyModel.self) { _ in }
+        XCTAssertEqual(try manual.state(id: "a"), .ready)
+        XCTAssertThrowsError(try manual.acquire(id: "b", as: DummyModel.self)) { error in
+            XCTAssertEqual((error as? AllocWardenError)?.status, .budgetExceeded)
+        }
+        XCTAssertEqual(try manual.state(id: "a"), .ready)
+
+        let lru = try AllocWarden.createManager(budgetBytes: 2048, policy: .leastRecentlyUsed)
+        defer { lru.close() }
+        try lru.register(
+            id: "a",
+            estimate: try MemoryEstimate(residentBytes: 1500),
+            load: { DummyModel("a") }
+        )
+        try lru.register(
+            id: "b",
+            estimate: try MemoryEstimate(residentBytes: 1500),
+            load: { DummyModel("b") }
+        )
+        try lru.withLease(id: "a", as: DummyModel.self) { _ in }
+        try lru.withLease(id: "b", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "b")
+        }
+        XCTAssertEqual(try lru.state(id: "a"), .unloaded)
+        XCTAssertEqual(try lru.state(id: "b"), .ready)
     }
 
     func testTypeMismatchOnAcquireDoesNotLeakLease() throws {
@@ -201,7 +295,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         }
     }
 
-    func testMemoryEstimateRejectsOverflowAndNativeStatusRejectsOk() throws {
+    func testInputValidationBoundariesAndLocalizedError() throws {
         XCTAssertThrowsError(
             try MemoryEstimate(residentBytes: UInt64.max - 10, initializationExtraBytes: 20)
         ) { error in
@@ -209,9 +303,31 @@ final class AllocWardenSwiftTests: XCTestCase {
                 XCTFail("Expected .invalidArgument, got \(error)")
                 return
             }
+            XCTAssertTrue(error.localizedDescription.contains("overflows"))
         }
+        XCTAssertThrowsError(
+            try MemoryEstimate(residentBytes: UInt64.max - 10, workingExtraBytes: 20)
+        )
+        XCTAssertThrowsError(try PressureOptions(maxSampleAgeMs: 0))
+        XCTAssertThrowsError(try SchedulerOptions(maxConcurrentTasks: 0, maxPendingTasks: 8))
+        XCTAssertThrowsError(try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 0))
+        XCTAssertThrowsError(try AllocWardenError.nativeStatus(.ok, operation: "test"))
 
-        XCTAssertThrowsError(try AllocWardenError.nativeStatus(.ok, operation: "test")) { error in
+        let stopErr = AllocWardenError.stopTokenInvalidated
+        XCTAssertEqual(
+            stopErr.localizedDescription,
+            "StopToken is only valid during task callback execution"
+        )
+
+        let manager = try AllocWarden.createManager(budgetBytes: 1024)
+        defer { manager.close() }
+        XCTAssertThrowsError(
+            try manager.register(
+                id: "",
+                estimate: try MemoryEstimate(residentBytes: 64),
+                load: { DummyModel("empty") }
+            )
+        ) { error in
             guard case .invalidArgument = error as? AllocWardenError else {
                 XCTFail("Expected .invalidArgument, got \(error)")
                 return
@@ -302,7 +418,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertNotNil(pressure.admission)
     }
 
-    func testCalibrateMemoryComputesObservedRecommendedAndOverflow() throws {
+    func testCalibrateMemoryComputesObservedRecommendedAndSumOverflow() throws {
         let run = CalibrationRun(
             baseline: pssObservation(sampledAtNs: 10, pssBytes: 100),
             loading: [pssObservation(sampledAtNs: 20, pssBytes: 420)],
@@ -332,6 +448,7 @@ final class AllocWardenSwiftTests: XCTestCase {
             )
         )
 
+        // Empty loading array (exercises nil baseAddress handling).
         let missing = try AllocWarden.calibrateMemory(
             run: CalibrationRun(
                 baseline: run.baseline,
@@ -343,6 +460,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(missing.error, .missingSamples)
         XCTAssertNil(missing.recommended)
 
+        // Component padding overflow.
         let nineTenths = (UInt64.max / 10) * 9
         let overflowRun = CalibrationRun(
             baseline: pssObservation(sampledAtNs: 10, pssBytes: 0),
@@ -357,25 +475,84 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(overflow.error, .overflow)
         XCTAssertNotNil(overflow.observed)
         XCTAssertNil(overflow.recommended)
+
+        // Sum overflow: resident + init_extra > UInt64.max even with 0% margin and valid floor.
+        let sixTenths = (UInt64.max / 10) * 6
+        let fiveTenths = (UInt64.max / 10) * 5
+        let sumOverflowRun = CalibrationRun(
+            baseline: pssObservation(sampledAtNs: 10, pssBytes: 0),
+            loading: [pssObservation(sampledAtNs: 20, pssBytes: sixTenths)],
+            resident: pssObservation(sampledAtNs: 30, pssBytes: sixTenths),
+            working: [pssObservation(sampledAtNs: 40, pssBytes: sixTenths)]
+        )
+        let sumOverflow = try AllocWarden.calibrateMemory(
+            run: sumOverflowRun,
+            floor: try MemoryEstimate(residentBytes: 0, initializationExtraBytes: fiveTenths),
+            options: CalibrationOptions(metric: .pss, safetyMarginPercent: 0)
+        )
+        XCTAssertEqual(sumOverflow.error, .overflow)
+        XCTAssertNil(sumOverflow.recommended)
     }
 
-    func testLeaseCanOutliveManagerCloseSafely() throws {
-        let destroys = AtomicCounter()
-        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
-        try manager.register(
-            id: "surviving",
-            estimate: try MemoryEstimate(residentBytes: 1024),
-            load: { DummyModel("live") },
-            destroy: { _ in destroys.increment() }
-        )
+    func testLeaseCanOutliveManagerCloseAndDeinitReleasesBeforeDestroy() throws {
+        let destroys = LockedCounter()
+        let deinitCount = LockedCounter()
+        let leaseSeenClosedInDestroy = LockedFlag(false)
 
-        let lease = try manager.acquire(id: "surviving", as: DummyModel.self)
-        manager.close()
-        XCTAssertTrue(manager.isClosed)
-        XCTAssertEqual(try lease.get().name, "live")
-        XCTAssertEqual(destroys.current, 0)
-        lease.close()
+        final class TrackedObj: @unchecked Sendable {
+            let deinitCount: LockedCounter
+            init(_ deinitCount: LockedCounter) {
+                self.deinitCount = deinitCount
+            }
+            deinit {
+                deinitCount.increment()
+            }
+        }
+
+        // Case 1: Dropping lease without calling close() triggers deinit and frees TrackedObj.
+        weak var weakObj: TrackedObj?
+        do {
+            let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+            try manager.register(
+                id: "surviving",
+                estimate: try MemoryEstimate(residentBytes: 1024),
+                load: { TrackedObj(deinitCount) },
+                destroy: { _ in destroys.increment() }
+            )
+            let lease = try manager.acquire(id: "surviving", as: TrackedObj.self)
+            manager.close()
+            XCTAssertTrue(manager.isClosed)
+            weakObj = try lease.get()
+            XCTAssertNotNil(weakObj)
+            XCTAssertEqual(destroys.current, 0)
+            // Intentionally drop lease without explicit close() to exercise ResourceLease.deinit.
+        }
         XCTAssertEqual(destroys.current, 1)
+        XCTAssertEqual(deinitCount.current, 1)
+        XCTAssertNil(weakObj)
+
+        // Case 2: Explicit lease.close() clears cache and marks lease closed before destroy runs.
+        let leaseBox = LockedBox<ResourceLease<TrackedObj>?>(nil)
+        let manager2 = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        try manager2.register(
+            id: "explicit-close",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { TrackedObj(deinitCount) },
+            destroy: { _ in
+                if let l = leaseBox.get(), l.isClosed {
+                    leaseSeenClosedInDestroy.set(true)
+                }
+                destroys.increment()
+            }
+        )
+        let lease2 = try manager2.acquire(id: "explicit-close", as: TrackedObj.self)
+        leaseBox.set(lease2)
+        manager2.close()
+        lease2.close()
+        leaseBox.set(nil)
+        XCTAssertTrue(leaseSeenClosedInDestroy.current)
+        XCTAssertEqual(destroys.current, 2)
+        XCTAssertEqual(deinitCount.current, 2)
     }
 
     func testConcurrentCloseDuringActiveCallsIsSafe() throws {
@@ -387,13 +564,15 @@ final class AllocWardenSwiftTests: XCTestCase {
             destroy: { _ in }
         )
 
+        let workersStarted = DispatchSemaphore(value: 0)
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .userInitiated)
         for _ in 0..<4 {
             group.enter()
             queue.async {
                 defer { group.leave() }
-                for _ in 0..<200 {
+                workersStarted.signal()
+                for _ in 0..<250 {
                     do {
                         _ = try manager.memory()
                     } catch let error as AllocWardenError {
@@ -406,9 +585,96 @@ final class AllocWardenSwiftTests: XCTestCase {
                 }
             }
         }
-        Thread.sleep(forTimeInterval: 0.002)
+        for _ in 0..<4 {
+            XCTAssertEqual(workersStarted.wait(timeout: .now() + 5), .success)
+        }
         manager.close()
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         XCTAssertTrue(manager.isClosed)
+    }
+
+    func testNativeHandleConcurrentCloseWaitsForDestroyCompletion() throws {
+        let destroyEntered = DispatchSemaphore(value: 0)
+        let allowDestroyExit = DispatchSemaphore(value: 0)
+        let destroyFinished = LockedFlag(false)
+        let secondCloseReturnedAfterDestroy = LockedFlag(false)
+
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        try manager.register(
+            id: "slow",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { DummyModel("slow") },
+            destroy: { _ in
+                destroyEntered.signal()
+                _ = allowDestroyExit.wait(timeout: .now() + 5)
+                destroyFinished.set(true)
+            }
+        )
+        try manager.withLease(id: "slow", as: DummyModel.self) { _ in }
+
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            manager.close()
+        }
+
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 5), .success)
+
+        let secondCloserStarted = DispatchSemaphore(value: 0)
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            secondCloserStarted.signal()
+            manager.close()
+            secondCloseReturnedAfterDestroy.set(destroyFinished.current)
+        }
+
+        XCTAssertEqual(secondCloserStarted.wait(timeout: .now() + 5), .success)
+        allowDestroyExit.signal()
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(destroyFinished.current)
+        XCTAssertTrue(secondCloseReturnedAfterDestroy.current)
+    }
+
+    func testReentrantCloseFromLoadAndDestroyDoesNotDeadlock() throws {
+        // Case 1: re-entrant close() inside load()
+        let manager1Box = LockedBox<ResourceManager?>(nil)
+        let destroyCount1 = LockedCounter()
+        let m1 = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        manager1Box.set(m1)
+        try m1.register(
+            id: "reentrant-load",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: {
+                manager1Box.get()?.close()
+                return DummyModel("loaded")
+            },
+            destroy: { _ in destroyCount1.increment() }
+        )
+        let lease = try m1.acquire(id: "reentrant-load", as: DummyModel.self)
+        XCTAssertTrue(m1.isClosed)
+        lease.close()
+        XCTAssertEqual(destroyCount1.current, 1)
+
+        // Case 2: re-entrant close() inside destroy() during unload()
+        let manager2Box = LockedBox<ResourceManager?>(nil)
+        let destroyCount2 = LockedCounter()
+        let m2 = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        manager2Box.set(m2)
+        try m2.register(
+            id: "reentrant-destroy",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { DummyModel("x") },
+            destroy: { _ in
+                destroyCount2.increment()
+                manager2Box.get()?.close()
+            }
+        )
+        try m2.withLease(id: "reentrant-destroy", as: DummyModel.self) { _ in }
+        try m2.unload(id: "reentrant-destroy")
+        XCTAssertTrue(m2.isClosed)
+        XCTAssertEqual(destroyCount2.current, 1)
     }
 }

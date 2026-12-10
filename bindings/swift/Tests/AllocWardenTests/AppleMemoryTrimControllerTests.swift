@@ -4,46 +4,6 @@ import XCTest
 
 @testable import AllocWarden
 
-private final class AtomicIntBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int = 0
-
-    func increment() {
-        lock.lock()
-        value += 1
-        lock.unlock()
-    }
-
-    var current: Int {
-        lock.lock()
-        let v = value
-        lock.unlock()
-        return v
-    }
-}
-
-private final class AtomicValueBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: T
-
-    init(_ value: T) {
-        self.value = value
-    }
-
-    func set(_ newValue: T) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-
-    func get() -> T {
-        lock.lock()
-        let v = value
-        lock.unlock()
-        return v
-    }
-}
-
 final class AppleMemoryTrimControllerTests: XCTestCase {
     func testBackgroundAndForegroundTransitionsAdjustAndRestoreBudget() throws {
         let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
@@ -78,8 +38,35 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertFalse(try controller.onAppForegrounded())
     }
 
+    func testFailedBackgroundBudgetDoesNotCorruptForegroundRestoreState() throws {
+        let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
+        defer { manager.close() }
+        try manager.register(
+            id: "pinned",
+            estimate: try MemoryEstimate(residentBytes: 16 * 1024 * 1024),
+            load: { "pinned-weights" }
+        )
+
+        let controller = AppleMemoryTrimController(
+            manager: manager,
+            probe: nil,
+            policy: AppleMemoryPolicy(backgroundBudgetBytes: 8 * 1024 * 1024)
+        )
+
+        // Hold an active lease exceeding backgroundBudgetBytes so setBudget throws .budgetExceeded.
+        let lease = try manager.acquire(id: "pinned", as: String.self)
+        let bgReport = try controller.onAppBackgrounded()
+        XCTAssertFalse(bgReport.budgetAdjusted)
+        XCTAssertEqual(try manager.memory().budgetBytes, 32 * 1024 * 1024)
+        lease.close()
+
+        // Adjust budget manually; onAppForegrounded() must NOT revert to stale saved budget.
+        try manager.setBudget(24 * 1024 * 1024)
+        XCTAssertFalse(try controller.onAppForegrounded())
+        XCTAssertEqual(try manager.memory().budgetBytes, 24 * 1024 * 1024)
+    }
+
     func testBackgroundDoesNotRaiseBudgetAndForegroundClearsStaleState() throws {
-        // Case 1: backgroundBudgetBytes > current budget must NOT raise budget.
         let m1 = try AllocWarden.createManager(budgetBytes: 8 * 1024 * 1024)
         defer { m1.close() }
         let c1 = AppleMemoryTrimController(
@@ -92,7 +79,6 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertEqual(try m1.memory().budgetBytes, 8 * 1024 * 1024)
         XCTAssertFalse(try c1.onAppForegrounded())
 
-        // Case 2: externally raised budget clears background state cleanly without lowering.
         let m2 = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
         defer { m2.close() }
         let c2 = AppleMemoryTrimController(
@@ -112,7 +98,80 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertEqual(try m2.memory().budgetBytes, 64 * 1024 * 1024)
     }
 
-    func testCriticalPressureWithTrimOnCriticalAvoidsDoubleTrim() throws {
+    func testConcurrentBackgroundAndForegroundTransitionsPreserveConsistentBudget() throws {
+        let foregroundBudget: UInt64 = 32 * 1024 * 1024
+        let backgroundBudget: UInt64 = 8 * 1024 * 1024
+
+        let manager = try AllocWarden.createManager(budgetBytes: foregroundBudget)
+        defer { manager.close() }
+        let trimEntered = DispatchSemaphore(value: 0)
+        let allowTrimFinish = DispatchSemaphore(value: 0)
+
+        try manager.register(
+            id: "slow-evict",
+            estimate: try MemoryEstimate(residentBytes: 4 * 1024 * 1024),
+            load: { "weights" },
+            destroy: { _ in
+                trimEntered.signal()
+                _ = allowTrimFinish.wait(timeout: .now() + 5)
+            }
+        )
+        try manager.withLease(id: "slow-evict", as: String.self) { _ in }
+
+        let controller = AppleMemoryTrimController(
+            manager: manager,
+            probe: nil,
+            policy: AppleMemoryPolicy(
+                trimIdleOnBackground: true,
+                backgroundBudgetBytes: backgroundBudget
+            )
+        )
+
+        // Start background transition; while trimIdle() is in flight, foreground arrives.
+        let bgDone = DispatchSemaphore(value: 0)
+        let bgReportBox = LockedBox<AppleMemoryReport?>(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgReportBox.set(try? controller.onAppBackgrounded())
+            bgDone.signal()
+        }
+
+        XCTAssertEqual(trimEntered.wait(timeout: .now() + 5), .success)
+        // App returns to foreground before background trim completes.
+        XCTAssertFalse(try controller.onAppForegrounded())
+        allowTrimFinish.signal()
+
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 5), .success)
+        // Epoch guard must prevent the stale background transition from lowering foreground budget!
+        XCTAssertEqual(bgReportBox.get()?.budgetAdjusted, false)
+        XCTAssertEqual(try manager.memory().budgetBytes, foregroundBudget)
+
+        // Rapid concurrent BG/FG oscillation must always leave budget valid and restorable.
+        let group = DispatchGroup()
+        for t in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                for _ in 0..<100 {
+                    if t == 0 {
+                        _ = try? controller.onAppBackgrounded()
+                    } else {
+                        _ = try? controller.onAppForegrounded()
+                    }
+                    if let snap = try? manager.memory() {
+                        XCTAssertTrue(
+                            snap.budgetBytes == foregroundBudget
+                                || snap.budgetBytes == backgroundBudget
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        _ = try controller.onAppForegrounded()
+        XCTAssertEqual(try manager.memory().budgetBytes, foregroundBudget)
+    }
+
+    func testCriticalPressureWithTrimOnCriticalAvoidsDoubleTrimAndSaturatesEvictedCount() throws {
         let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
         defer { manager.close() }
         let probe = try AllocWarden.createMemoryProbe()
@@ -146,9 +205,27 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertEqual(report.pressureResult?.evictedCount, 1)
         XCTAssertEqual(report.idleEvictedCount, 0)
         XCTAssertEqual(report.totalEvictedCount, 1)
+
+        // Saturating addition in AppleMemoryReport.totalEvictedCount (HIGH-04) + public init (MED-06)
+        let syntheticPressure = PressureResult(
+            pressure: .critical,
+            observedHeadroomBytes: 0,
+            applied: true,
+            admission: nil,
+            evictedCount: UInt64.max - 1,
+            observation: MemoryObservation(sampledAtNs: 1)
+        )
+        let saturated = AppleMemoryReport(
+            event: .critical,
+            pressureResult: syntheticPressure,
+            idleEvictedCount: 10,
+            budgetAdjusted: false
+        )
+        XCTAssertEqual(saturated.totalEvictedCount, UInt64.max)
+        XCTAssertEqual(AppleMemoryEvent.allCases.count, 3)
     }
 
-    func testAppleMemoryObserverOffloadsAndIgnoresLateEventsAfterClose() throws {
+    func testAppleMemoryObserverOffloadsAndIgnoresLateEventsAndErrorsAfterClose() throws {
         let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
         defer { manager.close() }
         try manager.register(
@@ -166,9 +243,9 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         )
 
         let done = DispatchSemaphore(value: 0)
-        let reportBox = AtomicValueBox<AppleMemoryReport?>(nil)
-        let reportCount = AtomicIntBox()
-        let errorCount = AtomicIntBox()
+        let reportBox = LockedBox<AppleMemoryReport?>(nil)
+        let reportCount = LockedCounter()
+        let errorCount = LockedCounter()
 
         let observer = AppleMemoryObserver(
             controller: controller,
@@ -194,12 +271,82 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertEqual(reportBox.get()?.idleEvictedCount, 1)
         XCTAssertTrue(reportBox.get()?.budgetAdjusted == true)
 
-        // Late events after close() must be ignored silently.
+        // Close manager too; late events must never invoke onReport or onError.
+        manager.close()
         observer.post(.warning)
         observer.post(.critical)
         observer.postForeground()
         observer.closeAndDrain()
         XCTAssertEqual(reportCount.current, 1)
         XCTAssertEqual(errorCount.current, 0)
+
+        // Mask decoder rejects empty mask (HIGH-03).
+        XCTAssertNil(AppleMemoryObserver.decodeMemoryPressureMask(isCritical: false, isWarning: false))
+        XCTAssertEqual(
+            AppleMemoryObserver.decodeMemoryPressureMask(isCritical: false, isWarning: true),
+            .warning
+        )
+        XCTAssertEqual(
+            AppleMemoryObserver.decodeMemoryPressureMask(isCritical: true, isWarning: true),
+            .critical
+        )
+    }
+
+    func testAppleMemoryObserverCloseAndDrainFromCallbackAndConcurrentQueue() throws {
+        let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
+        defer { manager.close() }
+        let controller = AppleMemoryTrimController(manager: manager, probe: nil)
+
+        // 1. Re-entrant closeAndDrain() from inside onReport must NOT deadlock.
+        let observerBox = LockedBox<AppleMemoryObserver?>(nil)
+        let callbackFinished = DispatchSemaphore(value: 0)
+        let observer1 = AppleMemoryObserver(
+            controller: controller,
+            queue: DispatchQueue.global(qos: .utility),
+            observeSystemEvents: false,
+            onReport: { _ in
+                observerBox.get()?.closeAndDrain()
+                callbackFinished.signal()
+            }
+        )
+        observerBox.set(observer1)
+        observer1.post(.warning)
+        XCTAssertEqual(callbackFinished.wait(timeout: .now() + 5), .success)
+        observer1.closeAndDrain()
+        XCTAssertTrue(observer1.isClosed)
+
+        // 2. Concurrent target queue: closeAndDrain() waits for all enqueued work to finish.
+        let workStarted = DispatchSemaphore(value: 0)
+        let allowWorkEnd = DispatchSemaphore(value: 0)
+        let workCompleted = LockedFlag(false)
+        let observer2 = AppleMemoryObserver(
+            controller: controller,
+            queue: DispatchQueue.global(qos: .userInitiated),
+            observeSystemEvents: false,
+            onReport: { _ in
+                workStarted.signal()
+                _ = allowWorkEnd.wait(timeout: .now() + 5)
+                workCompleted.set(true)
+            }
+        )
+        observer2.post(.warning)
+        XCTAssertEqual(workStarted.wait(timeout: .now() + 5), .success)
+
+        let drainReturned = DispatchSemaphore(value: 0)
+        let drainedAfterWork = LockedFlag(false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            observer2.closeAndDrain()
+            drainedAfterWork.set(workCompleted.current)
+            drainReturned.signal()
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !observer2.isClosed && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        XCTAssertTrue(observer2.isClosed)
+        allowWorkEnd.signal()
+        XCTAssertEqual(drainReturned.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(workCompleted.current)
+        XCTAssertTrue(drainedAfterWork.current)
     }
 }

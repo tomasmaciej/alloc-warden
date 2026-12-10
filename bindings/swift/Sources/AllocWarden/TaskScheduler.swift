@@ -1,10 +1,27 @@
 import CAllocWarden
 import Foundation
 
+private final class StopCallbackKeyCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counter: UInt64 = 0
+
+    func nextKey() -> String {
+        lock.lock()
+        counter &+= 1
+        let value = counter
+        lock.unlock()
+        return "io.github.tomasmaciej.allocwarden.stopcb.\(value)"
+    }
+}
+
+private let stopCallbackKeyCounter = StopCallbackKeyCounter()
+
 private final class StopCallbackBox: @unchecked Sendable {
+    let invocationKey: String
     let onStop: @Sendable () -> Void
 
-    init(onStop: @escaping @Sendable () -> Void) {
+    init(invocationKey: String, onStop: @escaping @Sendable () -> Void) {
+        self.invocationKey = invocationKey
         self.onStop = onStop
     }
 }
@@ -14,34 +31,64 @@ private func cStopCallbackInvoke(_ context: UnsafeMutableRawPointer?) {
         return
     }
     let box = Unmanaged<StopCallbackBox>.fromOpaque(context).takeUnretainedValue()
+    let dict = Thread.current.threadDictionary
+    dict[box.invocationKey] = true
+    defer { dict.removeObject(forKey: box.invocationKey) }
     box.onStop()
 }
 
+/// Handle representing a cooperative stop callback registered on a `StopToken`.
+///
+/// Calling `close()` waits until any in-flight `onStop` invocation has returned and the native
+/// callback has been destroyed, unless invoked re-entrantly from inside its own `onStop` closure
+/// (in which case destruction is safely deferred to `StopToken.invalidate()` or `deinit`).
 public final class StopCallbackRegistration: @unchecked Sendable {
-    private let lock = NSLock()
+    private let invocationKey: String
+    private let condition = NSCondition()
     private var rawCallback: OpaquePointer?
     private var rawContext: UnsafeMutableRawPointer?
     private var onClose: (@Sendable (ObjectIdentifier) -> Void)?
+    private var closing: Bool = false
+    private var destroyed: Bool = false
 
     internal init(
+        invocationKey: String,
         rawCallback: OpaquePointer,
         rawContext: UnsafeMutableRawPointer,
         onClose: @escaping @Sendable (ObjectIdentifier) -> Void
     ) {
+        self.invocationKey = invocationKey
         self.rawCallback = rawCallback
         self.rawContext = rawContext
         self.onClose = onClose
     }
 
     public func close() {
-        lock.lock()
+        // Avoid self-deadlock or AB-BA deadlock when closed from inside its own onStop callback.
+        if Thread.current.threadDictionary[invocationKey] != nil {
+            return
+        }
+
+        condition.lock()
+        if destroyed {
+            condition.unlock()
+            return
+        }
+        if closing {
+            while !destroyed {
+                condition.wait()
+            }
+            condition.unlock()
+            return
+        }
+        closing = true
         let cb = rawCallback
         let ctx = rawContext
         let notify = onClose
         rawCallback = nil
         rawContext = nil
         onClose = nil
-        lock.unlock()
+        condition.unlock()
 
         if let cb {
             // Destroy C stop callback first (waits for any in-flight invocation to return).
@@ -50,6 +97,12 @@ public final class StopCallbackRegistration: @unchecked Sendable {
         if let ctx {
             Unmanaged<StopCallbackBox>.fromOpaque(ctx).release()
         }
+
+        condition.lock()
+        destroyed = true
+        condition.broadcast()
+        condition.unlock()
+
         notify?(ObjectIdentifier(self))
     }
 
@@ -58,6 +111,10 @@ public final class StopCallbackRegistration: @unchecked Sendable {
     }
 }
 
+/// Cooperative cancellation token valid only during the execution of a scheduled task callback.
+///
+/// Accessing `isStopRequested` or `registerCallback(_:)` after the task callback returns throws
+/// `AllocWardenError.stopTokenInvalidated`.
 public final class StopToken: @unchecked Sendable {
     private let condition = NSCondition()
     private var rawHandle: OpaquePointer?
@@ -73,9 +130,7 @@ public final class StopToken: @unchecked Sendable {
         condition.lock()
         guard !invalidated, let handle = rawHandle else {
             condition.unlock()
-            throw AllocWardenError.handleClosed(
-                "StopToken is only valid during task callback execution"
-            )
+            throw AllocWardenError.stopTokenInvalidated
         }
         activeReaders += 1
         condition.unlock()
@@ -102,6 +157,8 @@ public final class StopToken: @unchecked Sendable {
         }
     }
 
+    /// Registers a cooperative stop callback. If stop was already requested, `onStop` may run
+    /// synchronously before this method returns.
     @discardableResult
     public func registerCallback(
         _ onStop: @escaping @Sendable () -> Void
@@ -109,7 +166,8 @@ public final class StopToken: @unchecked Sendable {
         let handle = try beginRead()
         defer { endRead() }
 
-        let box = StopCallbackBox(onStop: onStop)
+        let key = stopCallbackKeyCounter.nextKey()
+        let box = StopCallbackBox(invocationKey: key, onStop: onStop)
         let rawCtx = Unmanaged.passRetained(box).toOpaque()
         var rawCb: OpaquePointer?
         // Invoked outside condition lock: synchronous onStop() may query isStopRequested safely.
@@ -120,7 +178,11 @@ public final class StopToken: @unchecked Sendable {
             throw AllocWardenError.status(.internalError, operation: "registerStopCallback")
         }
 
-        let reg = StopCallbackRegistration(rawCallback: cbPtr, rawContext: rawCtx) { [weak self] id in
+        let reg = StopCallbackRegistration(
+            invocationKey: key,
+            rawCallback: cbPtr,
+            rawContext: rawCtx
+        ) { [weak self] id in
             guard let self else {
                 return
             }
@@ -147,6 +209,8 @@ public final class StopToken: @unchecked Sendable {
         condition.unlock()
 
         for reg in dangling {
+            // Waits for any concurrent reg.close() to finish aw_stop_callback_destroy before
+            // returning control to C where aw_stop_token will be destroyed.
             reg.close()
         }
     }
@@ -202,15 +266,15 @@ internal class AnyTaskContextBox: @unchecked Sendable {
         Int32(AW_INTERNAL_ERROR)
     }
 
-    func completeErased(result: aw_task_result) {}
+    func completeErased(result: aw_task_result?) {}
 }
 
 private final class TypedTaskContextBox<T: Sendable, R: Sendable>: AnyTaskContextBox,
     @unchecked Sendable
 {
-    private let block: @Sendable (T, StopToken) throws -> R
     let completionState = TaskCompletionState<R>()
     private let stateLock = NSLock()
+    private var block: (@Sendable (T, StopToken) throws -> R)?
     private var resultValue: R?
     private var failureError: (any Error)?
 
@@ -222,7 +286,12 @@ private final class TypedTaskContextBox<T: Sendable, R: Sendable>: AnyTaskContex
         resource: UnsafeMutableRawPointer?,
         stopToken: OpaquePointer?
     ) -> aw_status {
-        guard let resource, let stopToken else {
+        stateLock.lock()
+        let currentBlock = block
+        block = nil
+        stateLock.unlock()
+
+        guard let currentBlock, let resource, let stopToken else {
             return Int32(AW_INTERNAL_ERROR)
         }
         let token = StopToken(rawHandle: stopToken)
@@ -240,7 +309,7 @@ private final class TypedTaskContextBox<T: Sendable, R: Sendable>: AnyTaskContex
                 stateLock.unlock()
                 return Int32(AW_INTERNAL_ERROR)
             }
-            let value = try block(typed.value, token)
+            let value = try currentBlock(typed.value, token)
             stateLock.lock()
             resultValue = value
             stateLock.unlock()
@@ -259,7 +328,21 @@ private final class TypedTaskContextBox<T: Sendable, R: Sendable>: AnyTaskContex
         }
     }
 
-    override func completeErased(result: aw_task_result) {
+    override func completeErased(result: aw_task_result?) {
+        // Always release captured closure even for rejected tasks (QueueFull/Stopped/Cancelled).
+        stateLock.lock()
+        block = nil
+        stateLock.unlock()
+
+        guard let result else {
+            completionState.complete(
+                .failed(
+                    status: .internalError,
+                    cause: AllocWardenError.status(.internalError, operation: "taskComplete")
+                )
+            )
+            return
+        }
         completionState.complete(decodeOutcome(result))
     }
 
@@ -320,11 +403,11 @@ private func cTaskComplete(
     _ context: UnsafeMutableRawPointer?,
     _ result: UnsafePointer<aw_task_result>?
 ) {
-    guard let context, let result else {
+    guard let context else {
         return
     }
     let box = Unmanaged<AnyTaskContextBox>.fromOpaque(context).takeUnretainedValue()
-    box.completeErased(result: result.pointee)
+    box.completeErased(result: result?.pointee)
 }
 
 private func cTaskContextDestroy(_ context: UnsafeMutableRawPointer?) {
@@ -334,6 +417,11 @@ private func cTaskContextDestroy(_ context: UnsafeMutableRawPointer?) {
     Unmanaged<AnyTaskContextBox>.fromOpaque(context).release()
 }
 
+/// Handle to a task submitted to `TaskScheduler`.
+///
+/// Destroying (`close()`) a task handle does not cancel the task. Prefer `await task.value()`
+/// in async contexts; avoid calling `awaitBlocking(timeoutMs:)` from the Swift Concurrency
+/// cooperative thread pool.
 public final class ScheduledTask<R: Sendable>: @unchecked Sendable {
     public static var infiniteTimeoutMs: UInt32 {
         UInt32.max
@@ -361,6 +449,8 @@ public final class ScheduledTask<R: Sendable>: @unchecked Sendable {
         completionState.isCompleted
     }
 
+    /// Requests cooperative cancellation; returns `true` if this call transitioned the task
+    /// to cancelled/stopping.
     @discardableResult
     public func cancel() throws -> Bool {
         var accepted: UInt32 = 0
@@ -371,10 +461,14 @@ public final class ScheduledTask<R: Sendable>: @unchecked Sendable {
         return accepted != 0
     }
 
+    /// Non-blocking poll returning the terminal outcome if ready, or `nil` if still in flight.
     public func poll() throws -> TaskOutcome<R>? {
         try awaitBlocking(timeoutMs: 0)
     }
 
+    /// Blocks the calling OS thread up to `timeoutMs` milliseconds waiting for completion.
+    ///
+    /// - Important: Do not call from a Swift Concurrency cooperative thread; use `await value()`.
     public func awaitBlocking(timeoutMs: UInt32 = UInt32.max) throws -> TaskOutcome<R>? {
         var rawResult = aw_task_result()
         let status = try handle.use { taskPtr in
@@ -387,6 +481,10 @@ public final class ScheduledTask<R: Sendable>: @unchecked Sendable {
         return decodeFn(rawResult)
     }
 
+    /// Suspends without blocking any cooperative thread until the task reaches a terminal state.
+    ///
+    /// Cancelling the enclosing Swift `Task` forwards cooperative cancellation to the native task
+    /// and awaits its terminal outcome (typically `.cancelled`).
     public func value() async -> TaskOutcome<R> {
         await withTaskCancellationHandler {
             await completionState.wait()
@@ -400,6 +498,7 @@ public final class ScheduledTask<R: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Bounded, priority-aware worker pool executing tasks with exclusive resource leases.
 public final class TaskScheduler: @unchecked Sendable {
     private let handle: NativeHandle
     private let retention: ResourceManagerRetention
@@ -413,6 +512,7 @@ public final class TaskScheduler: @unchecked Sendable {
         handle.isClosed
     }
 
+    /// Submits a task for asynchronous execution and returns its `ScheduledTask` handle.
     public func submit<T: Sendable, R: Sendable>(
         resourceID: String,
         as type: T.Type = T.self,
@@ -453,11 +553,13 @@ public final class TaskScheduler: @unchecked Sendable {
         }
 
         guard let taskPtr = rawTask else {
+            // Ownership of rawCtx transferred to C ABI on AW_OK; do not double-release.
             throw AllocWardenError.status(.internalError, operation: "submit('\(resourceID)')")
         }
 
         let sharedRetention = retention
         let taskHandle = NativeHandle(rawHandle: taskPtr, name: "ScheduledTask('\(resourceID)')") { raw in
+            // aw_task_destroy is O(1) non-blocking deletion of the handle wrapper.
             aw_task_destroy(raw)
             withExtendedLifetime(sharedRetention) {}
         }
@@ -468,6 +570,17 @@ public final class TaskScheduler: @unchecked Sendable {
         )
     }
 
+    /// Submits a task, suspends until it completes without blocking cooperative threads, and
+    /// closes the task handle.
+    ///
+    /// Cancellation contract:
+    /// - If the enclosing Swift `Task` is already cancelled before submission, throws
+    ///   `CancellationError` without submitting native work.
+    /// - If the enclosing Swift `Task` is cancelled while running, forwards cooperative stop to
+    ///   the native worker, waits for the resource lease to be released, and throws
+    ///   `CancellationError` when the task terminates as `.cancelled`.
+    /// - If cancelled externally via `requestStop()` while the Swift `Task` is not cancelled,
+    ///   returns `TaskOutcome.cancelled`.
     public func execute<T: Sendable, R: Sendable>(
         resourceID: String,
         as type: T.Type = T.self,
@@ -477,9 +590,14 @@ public final class TaskScheduler: @unchecked Sendable {
         try Task.checkCancellation()
         let task = try submit(resourceID: resourceID, as: type, priority: priority, block)
         defer { task.close() }
-        return await task.value()
+        let outcome = await task.value()
+        if Task.isCancelled, case .cancelled = outcome {
+            throw CancellationError()
+        }
+        return outcome
     }
 
+    /// Stops admission, cancels pending tasks, and signals stop tokens on running tasks.
     public func requestStop() throws {
         let status = try handle.use { schedulerPtr in
             aw_scheduler_request_stop(schedulerPtr)
@@ -487,6 +605,7 @@ public final class TaskScheduler: @unchecked Sendable {
         try checkStatus(status, operation: "requestStop")
     }
 
+    /// Stops the scheduler and joins all worker threads before returning.
     public func close() {
         handle.close()
     }

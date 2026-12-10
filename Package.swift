@@ -8,6 +8,7 @@ let package = Package(
         .macOS(.v13),
         .tvOS(.v16),
         .watchOS(.v9),
+        .visionOS(.v1),
     ],
     products: [
         .library(
@@ -39,7 +40,7 @@ let package = Package(
                 .define(
                     "ALLOC_WARDEN_HAS_APPLE_MEMORY_PROBE",
                     to: "1",
-                    .when(platforms: [.macOS, .iOS, .tvOS, .watchOS])
+                    .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .visionOS])
                 ),
             ],
             linkerSettings: [

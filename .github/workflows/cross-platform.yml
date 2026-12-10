@@ -61,6 +61,9 @@ jobs:
         run: |
           swift --version
           swift test --parallel
+      - name: Run SwiftPM tests under ThreadSanitizer (TSan)
+        run: |
+          swift test --sanitize=thread
 
   windows-msvc:
     name: Windows (MSVC x64, Shared C ABI & Install)

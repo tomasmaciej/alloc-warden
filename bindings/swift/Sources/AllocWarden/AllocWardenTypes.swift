@@ -1,19 +1,20 @@
 import CAllocWarden
 import Foundation
 
+/// Status codes mirroring `aw_status` in `alloc_warden.h` (C ABI v1).
 public enum AllocWardenStatus: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case ok = 0
     case invalidArgument = 1
-    case alreadyRegistered = 2
-    case notFound = 3
-    case busy = 4
-    case budgetExceeded = 5
-    case loadFailed = 6
-    case outOfMemory = 7
-    case internalError = 8
-    case timeout = 9
-    case unsupported = 10
-    case memoryPressure = 11
+    case unknownResource = 2
+    case busy = 3
+    case budgetExceeded = 4
+    case loadFailed = 5
+    case memoryPressure = 6
+    case alreadyRegistered = 7
+    case outOfMemory = 8
+    case internalError = 9
+    case timeout = 10
+    case unsupported = 11
     case estimateRejected = 12
 
     public static func fromCode(_ code: Int32) -> AllocWardenStatus {
@@ -21,12 +22,20 @@ public enum AllocWardenStatus: Int32, CaseIterable, Sendable, Equatable, Hashabl
     }
 }
 
-public enum AllocWardenError: Error, Sendable, Equatable, CustomStringConvertible {
+/// Errors thrown by AllocWarden operations.
+public enum AllocWardenError: Error, LocalizedError, Sendable, Equatable, CustomStringConvertible {
+    /// A native C ABI call returned a non-`ok` status code.
     case status(AllocWardenStatus, operation: String)
+    /// An operation was attempted on a handle that has already been closed.
     case handleClosed(String)
+    /// A `StopToken` was accessed outside the dynamic extent of its task callback.
+    case stopTokenInvalidated
+    /// Caller supplied an invalid argument.
     case invalidArgument(String)
+    /// A registered resource was acquired or executed with an incompatible Swift type.
     case typeMismatch(expected: String, actual: String)
 
+    /// Creates a `.status` error while rejecting `.ok`.
     public static func nativeStatus(
         _ status: AllocWardenStatus,
         operation: String
@@ -52,11 +61,17 @@ public enum AllocWardenError: Error, Sendable, Equatable, CustomStringConvertibl
             return "\(operation) failed with \(status) (\(status.rawValue))"
         case let .handleClosed(name):
             return "\(name) has been closed"
+        case .stopTokenInvalidated:
+            return "StopToken is only valid during task callback execution"
         case let .invalidArgument(message):
             return "Invalid argument: \(message)"
         case let .typeMismatch(expected, actual):
             return "Resource type mismatch: expected \(expected), got \(actual)"
         }
+    }
+
+    public var errorDescription: String? {
+        description
     }
 }
 
@@ -78,11 +93,36 @@ internal func validateResourceID(_ id: String) throws {
     }
 }
 
+internal func decodeOptionalBytes(
+    _ value: aw_optional_bytes,
+    operation: String
+) throws -> UInt64? {
+    guard value.present <= 1 else {
+        throw AllocWardenError.status(.internalError, operation: operation)
+    }
+    return value.present == 1 ? value.value : nil
+}
+
+internal func optionalBytesToC(_ value: UInt64?) -> aw_optional_bytes {
+    var raw = aw_optional_bytes()
+    if let value {
+        raw.value = value
+        raw.present = 1
+    } else {
+        raw.value = 0
+        raw.present = 0
+    }
+    raw.reserved = 0
+    return raw
+}
+
+/// Eviction strategy used by `ResourceManager` when logical memory budget is tight.
 public enum EvictionPolicy: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case manual = 0
     case leastRecentlyUsed = 1
 }
 
+/// Lifecycle state of a registered resource.
 public enum ResourceState: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case unloaded = 0
     case ready = 1
@@ -98,43 +138,57 @@ public enum ResourceState: Int32, CaseIterable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Sampling granularity requested from `MemoryProbe`.
 public enum MemoryDetail: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case basic = 0
     case detailed = 1
 
-    internal static func fromNative(_ value: Int32) -> MemoryDetail {
-        MemoryDetail(rawValue: value) ?? .basic
+    internal static func fromNative(_ value: Int32) throws -> MemoryDetail {
+        guard let detail = MemoryDetail(rawValue: value) else {
+            throw AllocWardenError.status(.internalError, operation: "decodeMemoryDetail")
+        }
+        return detail
     }
 }
 
+/// Operating-system source backing a process resident memory reading.
 public enum ResidentMemorySource: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case unavailable = 0
     case processStatus = 1
     case smapsRollup = 2
     case machTaskInfo = 3
 
-    internal static func fromNative(_ value: Int32) -> ResidentMemorySource {
-        ResidentMemorySource(rawValue: value) ?? .unavailable
+    internal static func fromNative(_ value: Int32) throws -> ResidentMemorySource {
+        guard let source = ResidentMemorySource(rawValue: value) else {
+            throw AllocWardenError.status(.internalError, operation: "decodeResidentMemorySource")
+        }
+        return source
     }
 }
 
+/// Coarse memory pressure classification computed from a `MemoryProbe` sample.
 public enum MemoryPressure: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case unknown = 0
     case normal = 1
     case low = 2
     case critical = 3
 
-    internal static func fromNative(_ value: Int32) -> MemoryPressure {
-        MemoryPressure(rawValue: value) ?? .unknown
+    internal static func fromNative(_ value: Int32) throws -> MemoryPressure {
+        guard let pressure = MemoryPressure(rawValue: value) else {
+            throw AllocWardenError.status(.internalError, operation: "decodeMemoryPressure")
+        }
+        return pressure
     }
 }
 
+/// Strict task dispatch priority (`high > normal > low`, FIFO within each level).
 public enum TaskPriority: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case low = 0
     case normal = 1
     case high = 2
 }
 
+/// Terminal execution state of a scheduled task.
 public enum TaskStatus: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case completed = 0
     case cancelled = 1
@@ -151,11 +205,13 @@ public enum TaskStatus: Int32, CaseIterable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Metric series used by `AllocWarden.calibrateMemory`.
 public enum CalibrationMetric: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case pss = 0
     case rss = 1
 }
 
+/// Outcome code returned inside `CalibrationResult`.
 public enum CalibrationError: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case ok = 0
     case missingSamples = 1
@@ -173,6 +229,7 @@ public enum CalibrationError: Int32, CaseIterable, Sendable, Equatable, Hashable
     }
 }
 
+/// Logical memory footprint estimate (in bytes) for a resource.
 public struct MemoryEstimate: Sendable, Equatable, Hashable {
     public let residentBytes: UInt64
     public let initializationExtraBytes: UInt64
@@ -211,22 +268,25 @@ public struct MemoryEstimate: Sendable, Equatable, Hashable {
     }
 
     internal init(cValue: aw_memory_estimate) throws {
-        try self.init(
-            residentBytes: cValue.resident,
-            initializationExtraBytes: cValue.initialization_extra,
-            workingExtraBytes: cValue.working_extra
-        )
+        let maxExtra = max(cValue.initialization_extra, cValue.working_extra)
+        if maxExtra > UInt64.max - cValue.resident {
+            throw AllocWardenError.status(.internalError, operation: "decodeMemoryEstimate")
+        }
+        self.residentBytes = cValue.resident
+        self.initializationExtraBytes = cValue.initialization_extra
+        self.workingExtraBytes = cValue.working_extra
     }
 
     internal var cValue: aw_memory_estimate {
-        aw_memory_estimate(
-            resident: residentBytes,
-            initialization_extra: initializationExtraBytes,
-            working_extra: workingExtraBytes
-        )
+        var raw = aw_memory_estimate()
+        raw.resident = residentBytes
+        raw.initialization_extra = initializationExtraBytes
+        raw.working_extra = workingExtraBytes
+        return raw
     }
 }
 
+/// Point-in-time logical memory accounting snapshot of a `ResourceManager`.
 public struct MemorySnapshot: Sendable, Equatable, Hashable {
     public let budgetBytes: UInt64
     public let reservedBytes: UInt64
@@ -245,6 +305,7 @@ public struct MemorySnapshot: Sendable, Equatable, Hashable {
     }
 }
 
+/// Admission headroom and optimistic-concurrency revision of a `ResourceManager`.
 public struct AdmissionSnapshot: Sendable, Equatable, Hashable {
     public let remainingBytes: UInt64?
     public let revision: UInt64
@@ -254,12 +315,16 @@ public struct AdmissionSnapshot: Sendable, Equatable, Hashable {
         self.revision = revision
     }
 
-    internal init(cValue: aw_admission_snapshot) {
-        self.remainingBytes = cValue.remaining.present != 0 ? cValue.remaining.value : nil
+    internal init(cValue: aw_admission_snapshot) throws {
+        self.remainingBytes = try decodeOptionalBytes(
+            cValue.remaining,
+            operation: "decodeAdmissionSnapshot"
+        )
         self.revision = cValue.revision
     }
 }
 
+/// Best-effort process and device memory measurement from `MemoryProbe`.
 public struct MemoryObservation: Sendable, Equatable, Hashable {
     public let sampledAtNs: Int64
     public let residentBytes: UInt64?
@@ -293,40 +358,43 @@ public struct MemoryObservation: Sendable, Equatable, Hashable {
         self.detail = detail
     }
 
-    internal init(cValue: aw_memory_observation) {
+    internal init(cValue: aw_memory_observation) throws {
         self.sampledAtNs = cValue.sampled_at_ns
-        self.residentBytes = cValue.resident.present != 0 ? cValue.resident.value : nil
-        self.proportionalBytes = cValue.proportional.present != 0 ? cValue.proportional.value : nil
-        self.peakResidentBytes = cValue.peak_resident.present != 0 ? cValue.peak_resident.value : nil
-        self.swapBytes = cValue.swap.present != 0 ? cValue.swap.value : nil
-        self.totalBytes = cValue.total.present != 0 ? cValue.total.value : nil
-        self.availableBytes = cValue.available.present != 0 ? cValue.available.value : nil
-        self.residentSource = ResidentMemorySource.fromNative(cValue.resident_source)
-        self.detail = MemoryDetail.fromNative(cValue.detail)
+        self.residentBytes = try decodeOptionalBytes(cValue.resident, operation: "decodeObservation")
+        self.proportionalBytes = try decodeOptionalBytes(
+            cValue.proportional,
+            operation: "decodeObservation"
+        )
+        self.peakResidentBytes = try decodeOptionalBytes(
+            cValue.peak_resident,
+            operation: "decodeObservation"
+        )
+        self.swapBytes = try decodeOptionalBytes(cValue.swap, operation: "decodeObservation")
+        self.totalBytes = try decodeOptionalBytes(cValue.total, operation: "decodeObservation")
+        self.availableBytes = try decodeOptionalBytes(
+            cValue.available,
+            operation: "decodeObservation"
+        )
+        self.residentSource = try ResidentMemorySource.fromNative(cValue.resident_source)
+        self.detail = try MemoryDetail.fromNative(cValue.detail)
     }
 
     internal var cValue: aw_memory_observation {
-        aw_memory_observation(
-            resident: optionalBytesToC(residentBytes),
-            proportional: optionalBytesToC(proportionalBytes),
-            peak_resident: optionalBytesToC(peakResidentBytes),
-            swap: optionalBytesToC(swapBytes),
-            total: optionalBytesToC(totalBytes),
-            available: optionalBytesToC(availableBytes),
-            resident_source: residentSource.rawValue,
-            detail: detail.rawValue,
-            sampled_at_ns: sampledAtNs
-        )
+        var raw = aw_memory_observation()
+        raw.resident = optionalBytesToC(residentBytes)
+        raw.proportional = optionalBytesToC(proportionalBytes)
+        raw.peak_resident = optionalBytesToC(peakResidentBytes)
+        raw.swap = optionalBytesToC(swapBytes)
+        raw.total = optionalBytesToC(totalBytes)
+        raw.available = optionalBytesToC(availableBytes)
+        raw.resident_source = residentSource.rawValue
+        raw.detail = detail.rawValue
+        raw.sampled_at_ns = sampledAtNs
+        return raw
     }
 }
 
-internal func optionalBytesToC(_ value: UInt64?) -> aw_optional_bytes {
-    if let value {
-        return aw_optional_bytes(value: value, present: 1, reserved: 0)
-    }
-    return aw_optional_bytes(value: 0, present: 0, reserved: 0)
-}
-
+/// Configuration for `ResourceManager.refreshPressure(probe:options:)`.
 public struct PressureOptions: Sendable, Equatable, Hashable {
     public let safetyReserveBytes: UInt64
     public let lowHeadroomBytes: UInt64
@@ -368,15 +436,16 @@ public struct PressureOptions: Sendable, Equatable, Hashable {
     }
 
     internal var cValue: aw_pressure_options {
-        aw_pressure_options(
-            safety_reserve: safetyReserveBytes,
-            low_headroom: lowHeadroomBytes,
-            max_sample_age_ms: maxSampleAgeMs,
-            trim_on_critical: trimOnCritical ? 1 : 0
-        )
+        var raw = aw_pressure_options()
+        raw.safety_reserve = safetyReserveBytes
+        raw.low_headroom = lowHeadroomBytes
+        raw.max_sample_age_ms = maxSampleAgeMs
+        raw.trim_on_critical = trimOnCritical ? 1 : 0
+        return raw
     }
 }
 
+/// Result of refreshing physical memory pressure against a `ResourceManager`.
 public struct PressureResult: Sendable, Equatable, Hashable {
     public let pressure: MemoryPressure
     public let observedHeadroomBytes: UInt64
@@ -385,16 +454,38 @@ public struct PressureResult: Sendable, Equatable, Hashable {
     public let evictedCount: UInt64
     public let observation: MemoryObservation
 
-    internal init(cValue: aw_pressure_result) {
-        self.observation = MemoryObservation(cValue: cValue.observation)
-        self.pressure = MemoryPressure.fromNative(cValue.pressure)
-        self.applied = cValue.applied != 0
+    public init(
+        pressure: MemoryPressure,
+        observedHeadroomBytes: UInt64,
+        applied: Bool,
+        admission: AdmissionSnapshot?,
+        evictedCount: UInt64,
+        observation: MemoryObservation
+    ) {
+        self.pressure = pressure
+        self.observedHeadroomBytes = observedHeadroomBytes
+        self.applied = applied
+        self.admission = admission
+        self.evictedCount = evictedCount
+        self.observation = observation
+    }
+
+    internal init(cValue: aw_pressure_result) throws {
+        guard cValue.applied <= 1 else {
+            throw AllocWardenError.status(.internalError, operation: "decodePressureResult")
+        }
+        self.observation = try MemoryObservation(cValue: cValue.observation)
+        self.pressure = try MemoryPressure.fromNative(cValue.pressure)
+        self.applied = cValue.applied == 1
         self.observedHeadroomBytes = cValue.observed_headroom
-        self.admission = cValue.applied != 0 ? AdmissionSnapshot(cValue: cValue.admission) : nil
+        self.admission = cValue.applied == 1
+            ? try AdmissionSnapshot(cValue: cValue.admission)
+            : nil
         self.evictedCount = cValue.evicted
     }
 }
 
+/// Worker concurrency and bounded pending queue configuration for `TaskScheduler`.
 public struct SchedulerOptions: Sendable, Equatable, Hashable {
     public let maxConcurrentTasks: UInt32
     public let maxPendingTasks: UInt32
@@ -417,13 +508,14 @@ public struct SchedulerOptions: Sendable, Equatable, Hashable {
     }
 
     internal var cValue: aw_scheduler_options {
-        aw_scheduler_options(
-            max_concurrent_tasks: maxConcurrentTasks,
-            max_pending_tasks: maxPendingTasks
-        )
+        var raw = aw_scheduler_options()
+        raw.max_concurrent_tasks = maxConcurrentTasks
+        raw.max_pending_tasks = maxPendingTasks
+        return raw
     }
 }
 
+/// Options controlling `AllocWarden.calibrateMemory`.
 public struct CalibrationOptions: Sendable, Equatable, Hashable {
     public let metric: CalibrationMetric
     public let safetyMarginPercent: UInt32
@@ -436,13 +528,14 @@ public struct CalibrationOptions: Sendable, Equatable, Hashable {
     }
 
     internal var cValue: aw_calibration_options {
-        aw_calibration_options(
-            metric: metric.rawValue,
-            safety_margin_percent: safetyMarginPercent
-        )
+        var raw = aw_calibration_options()
+        raw.metric = metric.rawValue
+        raw.safety_margin_percent = safetyMarginPercent
+        return raw
     }
 }
 
+/// Ordered sequence of memory observations collected across a resource lifecycle run.
 public struct CalibrationRun: Sendable, Equatable, Hashable {
     public let baseline: MemoryObservation
     public let loading: [MemoryObservation]
@@ -462,22 +555,37 @@ public struct CalibrationRun: Sendable, Equatable, Hashable {
     }
 }
 
+/// Observed and safety-padded memory estimates produced by `AllocWarden.calibrateMemory`.
 public struct CalibrationResult: Sendable, Equatable, Hashable {
     public let error: CalibrationError
     public let observed: MemoryEstimate?
     public let recommended: MemoryEstimate?
 
+    public init(
+        error: CalibrationError,
+        observed: MemoryEstimate?,
+        recommended: MemoryEstimate?
+    ) {
+        self.error = error
+        self.observed = observed
+        self.recommended = recommended
+    }
+
     internal init(cValue: aw_calibration_result) throws {
+        guard cValue.has_observed <= 1, cValue.has_recommended <= 1 else {
+            throw AllocWardenError.status(.internalError, operation: "decodeCalibrationResult")
+        }
         self.error = try CalibrationError.fromNative(cValue.error)
-        self.observed = cValue.has_observed != 0
+        self.observed = cValue.has_observed == 1
             ? try MemoryEstimate(cValue: cValue.observed)
             : nil
-        self.recommended = cValue.has_recommended != 0
+        self.recommended = cValue.has_recommended == 1
             ? try MemoryEstimate(cValue: cValue.recommended)
             : nil
     }
 }
 
+/// Terminal outcome of a task submitted to `TaskScheduler`.
 public enum TaskOutcome<R: Sendable>: Sendable {
     case completed(R)
     case cancelled
@@ -485,4 +593,39 @@ public enum TaskOutcome<R: Sendable>: Sendable {
     case failed(status: AllocWardenStatus, cause: (any Error)?)
     case queueFull
     case stopped
+
+    /// Returns the completed value if `.completed`, or `nil` otherwise.
+    public var value: R? {
+        if case let .completed(result) = self {
+            return result
+        }
+        return nil
+    }
+
+    /// Unwraps `.completed(value)` or throws a corresponding error.
+    public func get() throws -> R {
+        switch self {
+        case let .completed(result):
+            return result
+        case .cancelled:
+            throw CancellationError()
+        case let .resourceUnavailable(status):
+            throw AllocWardenError.status(
+                status == .ok ? .internalError : status,
+                operation: "taskResourceAcquire"
+            )
+        case let .failed(status, cause):
+            if let cause {
+                throw cause
+            }
+            throw AllocWardenError.status(
+                status == .ok ? .internalError : status,
+                operation: "taskExecution"
+            )
+        case .queueFull:
+            throw AllocWardenError.status(.busy, operation: "taskQueueFull")
+        case .stopped:
+            throw AllocWardenError.handleClosed("TaskScheduler")
+        }
+    }
 }
