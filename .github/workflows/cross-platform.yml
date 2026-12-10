@@ -53,7 +53,7 @@ jobs:
           test -f "$prefix/include/alloc_warden/apple_memory_probe.hpp"
 
           cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
-            -DCMAKE_PREFIX_PATH="$prefix"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build /tmp/aw-consumer-build
           /tmp/aw-consumer-build/use_cpp
           /tmp/aw-consumer-build/use_c
@@ -96,7 +96,7 @@ jobs:
           cmake --install build/windows --prefix $prefix
 
           cmake -S tests/package_consumer -B C:/aw-consumer-build -G Ninja `
-            -DCMAKE_PREFIX_PATH="$prefix"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build C:/aw-consumer-build
 
           $env:PATH = "$prefix/bin;$env:PATH"

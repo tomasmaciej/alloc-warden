@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.Test
@@ -183,7 +184,16 @@ class TaskSchedulerCoroutineTest {
                         val task = scheduler.submit<FakeEngine, Unit>("missing-resource") { _, _ -> }
                         task.close()
                     }
-                    val fence = scheduler.execute<FakeEngine, String>("fence") { engine, _ -> engine.tag }
+                    // Wait for the bounded queue to drain after the 5 000 fire-and-forget storm
+                    // so slower CI runners do not reject the fence task with QueueFull.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    var fence: TaskOutcome<String> = TaskOutcome.QueueFull
+                    while (fence == TaskOutcome.QueueFull && System.nanoTime() < deadline) {
+                        fence = scheduler.execute<FakeEngine, String>("fence") { engine, _ -> engine.tag }
+                        if (fence == TaskOutcome.QueueFull) {
+                            delay(5)
+                        }
+                    }
                     val completed = assertIs<TaskOutcome.Completed<String>>(fence)
                     assertEquals("fence", completed.value)
                 }

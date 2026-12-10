@@ -140,7 +140,7 @@ jobs:
           /tmp/aw-pkgconfig-c
 
           cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
-            -DCMAKE_PREFIX_PATH="$prefix"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build /tmp/aw-consumer-build
           /tmp/aw-consumer-build/use_cpp
           /tmp/aw-consumer-build/use_c
