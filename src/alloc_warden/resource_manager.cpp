@@ -98,7 +98,8 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             return {AcquireError::None, Lease(slot.loaded, std::move(*working))};
         }
 
-        // All changes to the governor (including lease release) are serialized by this mutex.
+        // Reservations and lease releases acquire *mutex_; detached eviction releases run
+        // outside *mutex_ under MemoryGovernor's own lock.
         auto resident = governor_.try_reserve(resident_cost);
         auto transient = governor_.try_reserve(transient_cost);
         slot.transition = ResourceState::Loading;

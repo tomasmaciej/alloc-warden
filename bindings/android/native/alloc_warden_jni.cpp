@@ -217,6 +217,36 @@ JNIEnv* get_jni_env(JavaVM* vm) noexcept {
     return attachment.acquire(vm);
 }
 
+class ScopedLocalFrame final {
+   public:
+    ScopedLocalFrame(JNIEnv* env, jint capacity) noexcept : env_(env) {
+        if (env_ != nullptr) {
+            if (env_->PushLocalFrame(capacity) == JNI_OK) {
+                pushed_ = true;
+            } else if (env_->ExceptionCheck()) {
+                env_->ExceptionClear();
+            }
+        }
+    }
+
+    ~ScopedLocalFrame() {
+        if (pushed_ && env_ != nullptr) {
+            env_->PopLocalFrame(nullptr);
+        }
+    }
+
+    ScopedLocalFrame(const ScopedLocalFrame&) = delete;
+    ScopedLocalFrame& operator=(const ScopedLocalFrame&) = delete;
+
+    bool ok() const noexcept {
+        return pushed_;
+    }
+
+   private:
+    JNIEnv* env_ = nullptr;
+    bool pushed_ = false;
+};
+
 class ScopedUtfChars final {
    public:
     ScopedUtfChars(JNIEnv* env, jstring value) noexcept : env_(env), value_(value) {
@@ -428,6 +458,17 @@ bool encode_bytes(std::uint64_t value, jlong& output) noexcept {
     return true;
 }
 
+bool encode_estimate_for_jlong(const aw_memory_estimate& estimate, jlong& out_resident,
+                               jlong& out_init_extra, jlong& out_working_extra) noexcept {
+    if (!encode_bytes(estimate.resident, out_resident) ||
+        !encode_bytes(estimate.initialization_extra, out_init_extra) ||
+        !encode_bytes(estimate.working_extra, out_working_extra)) {
+        return false;
+    }
+    const jlong max_extra = std::max(out_init_extra, out_working_extra);
+    return max_extra <= std::numeric_limits<jlong>::max() - out_resident;
+}
+
 bool encode_optional(aw_optional_bytes value, jlong& bytes, jlong& present) noexcept {
     if (value.present > 1) {
         return false;
@@ -502,12 +543,19 @@ bool encode_admission(const aw_admission_snapshot& snapshot,
 
 bool resolve_resource_methods(JNIEnv* env, jobject adapter, jmethodID& out_load,
                               jmethodID& out_destroy) noexcept {
+    jclass cached_class = nullptr;
+    jmethodID cached_load = nullptr;
+    jmethodID cached_destroy = nullptr;
     {
         std::lock_guard lock(g_cache_mutex);
-        if (g_cached_methods.resource_adapter_class != nullptr &&
-            env->IsInstanceOf(adapter, g_cached_methods.resource_adapter_class) == JNI_TRUE) {
-            out_load = g_cached_methods.resource_load;
-            out_destroy = g_cached_methods.resource_destroy;
+        cached_class = g_cached_methods.resource_adapter_class;
+        cached_load = g_cached_methods.resource_load;
+        cached_destroy = g_cached_methods.resource_destroy;
+    }
+    if (cached_class != nullptr) {
+        if (env->IsInstanceOf(adapter, cached_class) == JNI_TRUE) {
+            out_load = cached_load;
+            out_destroy = cached_destroy;
             return true;
         }
         if (env->ExceptionCheck()) {
@@ -544,12 +592,19 @@ bool resolve_resource_methods(JNIEnv* env, jobject adapter, jmethodID& out_load,
 
 bool resolve_task_methods(JNIEnv* env, jobject callback, jmethodID& out_execute,
                           jmethodID& out_on_complete) noexcept {
+    jclass cached_class = nullptr;
+    jmethodID cached_execute = nullptr;
+    jmethodID cached_on_complete = nullptr;
     {
         std::lock_guard lock(g_cache_mutex);
-        if (g_cached_methods.task_callback_class != nullptr &&
-            env->IsInstanceOf(callback, g_cached_methods.task_callback_class) == JNI_TRUE) {
-            out_execute = g_cached_methods.task_execute;
-            out_on_complete = g_cached_methods.task_on_complete;
+        cached_class = g_cached_methods.task_callback_class;
+        cached_execute = g_cached_methods.task_execute;
+        cached_on_complete = g_cached_methods.task_on_complete;
+    }
+    if (cached_class != nullptr) {
+        if (env->IsInstanceOf(callback, cached_class) == JNI_TRUE) {
+            out_execute = cached_execute;
+            out_on_complete = cached_on_complete;
             return true;
         }
         if (env->ExceptionCheck()) {
@@ -587,11 +642,16 @@ bool resolve_task_methods(JNIEnv* env, jobject callback, jmethodID& out_execute,
 }
 
 bool resolve_stop_method(JNIEnv* env, jobject callback, jmethodID& out_on_stop) noexcept {
+    jclass cached_class = nullptr;
+    jmethodID cached_on_stop = nullptr;
     {
         std::lock_guard lock(g_cache_mutex);
-        if (g_cached_methods.stop_callback_class != nullptr &&
-            env->IsInstanceOf(callback, g_cached_methods.stop_callback_class) == JNI_TRUE) {
-            out_on_stop = g_cached_methods.stop_on_stop;
+        cached_class = g_cached_methods.stop_callback_class;
+        cached_on_stop = g_cached_methods.stop_on_stop;
+    }
+    if (cached_class != nullptr) {
+        if (env->IsInstanceOf(callback, cached_class) == JNI_TRUE) {
+            out_on_stop = cached_on_stop;
             return true;
         }
         if (env->ExceptionCheck()) {
@@ -632,6 +692,12 @@ void* jni_resource_load(void* context) noexcept {
 
     JNIEnv* env = get_jni_env(ctx->vm);
     if (env == nullptr) {
+        delete holder;
+        return nullptr;
+    }
+
+    ScopedLocalFrame local_frame(env, 16);
+    if (!local_frame.ok()) {
         delete holder;
         return nullptr;
     }
@@ -686,10 +752,14 @@ void jni_resource_destroy(void* context, void* resource) noexcept {
     if (ctx != nullptr && ctx->vm != nullptr && holder->global_ref != nullptr) {
         JNIEnv* env = get_jni_env(ctx->vm);
         if (env != nullptr) {
-            if (ctx->adapter_ref != nullptr && ctx->destroy_method != nullptr) {
-                env->CallVoidMethod(ctx->adapter_ref, ctx->destroy_method, holder->global_ref);
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
+            {
+                ScopedLocalFrame local_frame(env, 16);
+                if (local_frame.ok() && ctx->adapter_ref != nullptr &&
+                    ctx->destroy_method != nullptr) {
+                    env->CallVoidMethod(ctx->adapter_ref, ctx->destroy_method, holder->global_ref);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    }
                 }
             }
             env->DeleteGlobalRef(holder->global_ref);
@@ -709,6 +779,11 @@ aw_status jni_task_execute(void* context, void* resource, const aw_stop_token* s
 
     JNIEnv* env = get_jni_env(ctx->vm);
     if (env == nullptr) {
+        return AW_INTERNAL_ERROR;
+    }
+
+    ScopedLocalFrame local_frame(env, 16);
+    if (!local_frame.ok()) {
         return AW_INTERNAL_ERROR;
     }
 
@@ -733,6 +808,11 @@ void jni_task_complete(void* context, const aw_task_result* result) noexcept {
         return;
     }
 
+    ScopedLocalFrame local_frame(env, 16);
+    if (!local_frame.ok()) {
+        return;
+    }
+
     env->CallVoidMethod(
         ctx->callback_ref, ctx->on_complete_method, static_cast<jint>(result->status),
         static_cast<jint>(result->acquire_status), static_cast<jint>(result->callback_status));
@@ -754,6 +834,11 @@ void jni_stop_callback_invoke(void* context) noexcept {
 
     JNIEnv* env = get_jni_env(ctx->vm);
     if (env == nullptr) {
+        return;
+    }
+
+    ScopedLocalFrame local_frame(env, 16);
+    if (!local_frame.ok()) {
         return;
     }
 
@@ -1317,6 +1402,7 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
     const aw_optional_bytes headroom{
         has_headroom == JNI_TRUE ? static_cast<std::uint64_t>(headroom_bytes) : 0u,
         has_headroom == JNI_TRUE ? 1u : 0u,
+        0u,
     };
     aw_admission_snapshot snapshot{};
     const auto status = aw_manager_update_admission(manager_wrapper->manager,
@@ -1592,25 +1678,26 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeRegisterStopCallback(
         return AW_OUT_OF_MEMORY;
     }
 
+    std::unique_ptr<JniStopCallbackContext> ctx;
     std::unique_ptr<JniStopCallbackHandle> wrapper;
     try {
-        auto ctx = std::make_unique<JniStopCallbackContext>();
+        ctx = std::make_unique<JniStopCallbackContext>();
         ctx->vm = vm;
         ctx->callback_ref = callback_ref;
         ctx->on_stop_method = on_stop_method;
         wrapper = std::make_unique<JniStopCallbackHandle>();
-        wrapper->ctx = std::move(ctx);
     } catch (const std::bad_alloc&) {
-        if (!wrapper) {
+        if (!ctx) {
             env->DeleteGlobalRef(callback_ref);
         }
         return AW_OUT_OF_MEMORY;
     } catch (...) {
-        if (!wrapper) {
+        if (!ctx) {
             env->DeleteGlobalRef(callback_ref);
         }
         return AW_INTERNAL_ERROR;
     }
+    wrapper->ctx = std::move(ctx);
 
     aw_stop_callback* native_cb = nullptr;
     const auto status =
@@ -1754,17 +1841,23 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
     out[1] = static_cast<jlong>(result.has_observed);
     out[2] = static_cast<jlong>(result.has_recommended);
     if (result.has_observed) {
-        if (!encode_bytes(result.observed.resident, out[3]) ||
-            !encode_bytes(result.observed.initialization_extra, out[4]) ||
-            !encode_bytes(result.observed.working_extra, out[5])) {
-            return AW_INTERNAL_ERROR;
+        if (!encode_estimate_for_jlong(result.observed, out[3], out[4], out[5])) {
+            out[0] = static_cast<jlong>(AW_CALIBRATION_OVERFLOW);
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = 0;
+            out[4] = 0;
+            out[5] = 0;
+            return write_values(env, out_result, out) ? AW_OK : AW_INTERNAL_ERROR;
         }
     }
     if (result.has_recommended) {
-        if (!encode_bytes(result.recommended.resident, out[6]) ||
-            !encode_bytes(result.recommended.initialization_extra, out[7]) ||
-            !encode_bytes(result.recommended.working_extra, out[8])) {
-            return AW_INTERNAL_ERROR;
+        if (!encode_estimate_for_jlong(result.recommended, out[6], out[7], out[8])) {
+            out[0] = static_cast<jlong>(AW_CALIBRATION_OVERFLOW);
+            out[2] = 0;
+            out[6] = 0;
+            out[7] = 0;
+            out[8] = 0;
         }
     }
     return write_values(env, out_result, out) ? AW_OK : AW_INTERNAL_ERROR;

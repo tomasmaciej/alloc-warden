@@ -70,6 +70,8 @@ class ResourceManager final {
     // Rejects empty IDs, null factories, duplicate IDs and overflowing cold/working estimates.
     [[nodiscard]] bool register_resource(ResourceSpec spec);
     // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
+    // Batch LRU eviction avoids evicting idle entries when total reclaimable bytes are
+    // insufficient at planning time; under concurrency, freed budget may be claimed by peers.
     [[nodiscard]] AcquireResult acquire(const std::string& id);
     [[nodiscard]] UnloadError try_unload(const std::string& id);
     [[nodiscard]] bool unload(const std::string& id);

@@ -199,6 +199,43 @@ class AllocWardenKotlinTest {
     }
 
     @Test
+    fun calibrateMemoryMapsLongAndEstimateSumOverflowToOverflowError() {
+        // Case 1: Single padded component exceeds Long.MAX_VALUE (0.9 * MAX * 1.2 > MAX).
+        val nineTenths = (Long.MAX_VALUE / 10L) * 9L
+        val singleOverflowRun = CalibrationRun(
+            baseline = pssObservation(10L, 0L),
+            loading = listOf(pssObservation(20L, nineTenths)),
+            resident = pssObservation(30L, nineTenths),
+            working = listOf(pssObservation(40L, nineTenths)),
+        )
+        val singleOverflow = AllocWarden.calibrateMemory(
+            run = singleOverflowRun,
+            options = CalibrationOptions(metric = CalibrationMetric.PSS, safetyMarginPercent = 20),
+        )
+        assertEquals(CalibrationError.OVERFLOW, singleOverflow.error)
+        assertNotNull(singleOverflow.observed)
+        assertNull(singleOverflow.recommended)
+
+        // Case 2: Each recommended component fits in Long.MAX_VALUE, but resident + init_extra
+        // exceeds Long.MAX_VALUE (0.6*1.2 = 0.72 MAX + 0.4*1.2 = 0.48 MAX = 1.20 MAX).
+        val sixTenths = (Long.MAX_VALUE / 10L) * 6L
+        val sumOverflowRun = CalibrationRun(
+            baseline = pssObservation(10L, 0L),
+            loading = listOf(pssObservation(20L, Long.MAX_VALUE)),
+            resident = pssObservation(30L, sixTenths),
+            working = listOf(pssObservation(40L, sixTenths)),
+        )
+        val sumOverflow = AllocWarden.calibrateMemory(
+            run = sumOverflowRun,
+            options = CalibrationOptions(metric = CalibrationMetric.PSS, safetyMarginPercent = 20),
+        )
+        assertEquals(CalibrationError.OVERFLOW, sumOverflow.error)
+        val observed = assertNotNull(sumOverflow.observed)
+        assertEquals(sixTenths, observed.residentBytes)
+        assertNull(sumOverflow.recommended)
+    }
+
+    @Test
     fun loadFailureMapsToAllocWardenException() {
         AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
             manager.register<DummyModel>(

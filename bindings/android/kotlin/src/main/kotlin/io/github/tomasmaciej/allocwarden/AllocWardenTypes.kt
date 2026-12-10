@@ -283,6 +283,9 @@ internal object NativeDecoders {
         LongArray(OBSERVATION_FIELDS).also { encodeObservation(observation, it, 0) }
 
     fun encodeObservations(observations: List<MemoryObservation>): LongArray {
+        require(observations.size <= Int.MAX_VALUE / OBSERVATION_FIELDS) {
+            "Too many memory observations: ${observations.size}"
+        }
         val out = LongArray(observations.size * OBSERVATION_FIELDS)
         observations.forEachIndexed { index, obs ->
             encodeObservation(obs, out, index * OBSERVATION_FIELDS)

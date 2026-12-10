@@ -15,6 +15,7 @@
 _Static_assert(sizeof(aw_task_status) == 4, "task status ABI");
 _Static_assert(sizeof(aw_task_result) == 12, "task result ABI");
 _Static_assert(sizeof(aw_scheduler_options) == 8, "scheduler options ABI");
+_Static_assert(sizeof(aw_optional_bytes) == 16, "optional bytes ABI");
 _Static_assert(sizeof(aw_calibration_result) == 64, "calibration result ABI");
 _Static_assert(sizeof(aw_pressure_result) == 160, "pressure result ABI");
 
@@ -124,16 +125,17 @@ static void admission(void) {
     aw_manager* m = make_manager(&f);
     aw_admission_snapshot a, b;
     CHECK(aw_manager_get_admission(m, &a) == AW_OK && !a.remaining.present);
-    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){0, 1}, &b) == AW_OK);
-    CHECK(b.remaining.present && b.remaining.value == 0);
-    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){100, 1}, &a) == AW_BUSY);
+    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){0, 1, 0}, &b) == AW_OK);
+    CHECK(b.remaining.present && b.remaining.value == 0 && b.remaining.reserved == 0);
+    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){100, 1, 0}, &a) ==
+          AW_BUSY);
     aw_scheduler* s = make_scheduler(m);
     aw_task* t = submit(s, "model", work, &f);
     aw_task_result r = wait_result(t);
     CHECK(r.status == AW_TASK_RESOURCE_UNAVAILABLE && r.acquire_status == AW_MEMORY_PRESSURE);
     aw_task_destroy(t);
     CHECK(aw_manager_get_admission(m, &a) == AW_OK);
-    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){0, 0}, &b) == AW_OK);
+    CHECK(aw_manager_update_admission(m, a.revision, (aw_optional_bytes){0, 0, 0}, &b) == AW_OK);
     CHECK(!b.remaining.present);
     t = submit(s, "model", work, &f);
     CHECK(wait_result(t).status == AW_TASK_COMPLETED);
@@ -167,7 +169,7 @@ static void probe(void) {
 static aw_memory_observation observation(int64_t at, uint64_t pss) {
     aw_memory_observation o = {0};
     o.sampled_at_ns = at;
-    o.proportional = (aw_optional_bytes){pss, 1};
+    o.proportional = (aw_optional_bytes){pss, 1, 0};
     return o;
 }
 static void calibration(void) {
@@ -220,7 +222,8 @@ static void invalid(void) {
     aw_task_result r = {AW_TASK_FAILED, 99, 99};
     CHECK(aw_task_wait(NULL, 0, &r) == AW_INVALID_ARGUMENT && r.callback_status == 0);
     aw_admission_snapshot a;
-    CHECK(aw_manager_update_admission(m, 0, (aw_optional_bytes){1, 2}, &a) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_update_admission(m, 0, (aw_optional_bytes){1, 2, 0}, &a) ==
+          AW_INVALID_ARGUMENT);
     aw_calibration_run run = {0};
     run.loading_count = 1;
     aw_calibration_result cr;

@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -249,6 +250,56 @@ class TaskSchedulerCoroutineTest {
         }
         assertFailsWith<IllegalStateException> {
             token.registerCallback {}
+        }
+    }
+
+    @Test
+    fun stopTokenRegisterCallbackRacingWithInvalidateNeverLeaksOrHangs() = runBlocking {
+        // NEW-HIGH-02 regression: racing registerCallback() from a helper thread against
+        // callback exit / invalidate() must either register+clean up or throw IllegalStateException.
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("race-stop") },
+                destroy = {},
+            )
+
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 8))
+                .use { scheduler ->
+                    repeat(50) {
+                        val tokenReady = CountDownLatch(1)
+                        val allowExit = CountDownLatch(1)
+                        val sharedToken = AtomicReference<StopToken?>(null)
+                        val racer = Thread {
+                            if (tokenReady.await(5, TimeUnit.SECONDS)) {
+                                allowExit.countDown()
+                                val token = sharedToken.get()
+                                if (token != null) {
+                                    repeat(10) {
+                                        try {
+                                            token.registerCallback {}.close()
+                                        } catch (_: IllegalStateException) {
+                                            return@Thread
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        racer.start()
+
+                        val outcome = scheduler.execute<FakeEngine, Unit>("llm") { _, stop ->
+                            sharedToken.set(stop)
+                            tokenReady.countDown()
+                            allowExit.await(5, TimeUnit.SECONDS)
+                        }
+                        racer.join(5_000)
+                        assertIs<TaskOutcome.Completed<Unit>>(outcome)
+                        assertFailsWith<IllegalStateException> {
+                            assertNotNull(sharedToken.get()).registerCallback {}
+                        }
+                    }
+                }
         }
     }
 

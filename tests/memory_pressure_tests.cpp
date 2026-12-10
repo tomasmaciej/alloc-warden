@@ -301,6 +301,30 @@ void pressure_limits() {
     CHECK(manager.admission().remaining == 0);
 }
 
+void pressure_extreme_timestamp() {
+    struct FixedTimestampProbe final : MemoryProbe {
+        std::chrono::steady_clock::time_point ts{};
+        MemoryObservation sample(MemoryDetail detail) const override {
+            MemoryObservation obs;
+            obs.device = {1000, 500};
+            obs.detail = detail;
+            obs.sampled_at = ts;
+            return obs;
+        }
+    };
+    ResourceManager manager(1000);
+    FixedTimestampProbe probe;
+    probe.ts = std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration::min()};
+    const auto max_rep_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::duration::max());
+    MemoryPressureController control(
+        {.safety_reserve = 20, .low_headroom = 30, .max_sample_age = max_rep_ms});
+    // Elapsed time from duration::min() to positive now exceeds duration::max() -> stale/Unknown.
+    const auto result = control.refresh(manager, probe);
+    CHECK(result.pressure == MemoryPressure::Unknown);
+    CHECK(result.applied && result.applied->remaining == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -317,6 +341,7 @@ int main(int argc, char** argv) {
         {"pressure_parallel", pressure_parallel},
         {"pressure_scheduler", pressure_scheduler},
         {"pressure_limits", pressure_limits},
+        {"pressure_extreme_timestamp", pressure_extreme_timestamp},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

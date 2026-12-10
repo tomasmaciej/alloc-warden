@@ -203,7 +203,7 @@ aw_status map_state(aw::ResourceState state, aw_resource_state& out) {
 }
 
 aw_optional_bytes to_c(std::optional<aw::Bytes> value) {
-    return {value.value_or(0), value.has_value() ? 1u : 0u};
+    return {value.value_or(0), value.has_value() ? 1u : 0u, 0u};
 }
 std::optional<aw::Bytes> from_c(aw_optional_bytes value) {
     return value.present ? std::optional<aw::Bytes>{value.value} : std::nullopt;
@@ -240,13 +240,16 @@ int64_t steady_time_point_to_ns(std::chrono::steady_clock::time_point tp) {
             }
             return static_cast<int64_t>(ticks);
         }
-    } else {
+    } else if constexpr (std::ratio_greater_v<Period, std::nano>) {
         using Target = std::chrono::duration<int64_t, std::nano>;
         constexpr auto min_src = std::chrono::duration_cast<Duration>(Target::min() + Target{1});
         constexpr auto max_src = std::chrono::duration_cast<Duration>(Target::max() - Target{1});
         if (raw < min_src || raw > max_src) {
             throw std::overflow_error("Memory sample timestamp out of range");
         }
+        return std::chrono::duration_cast<Target>(raw).count();
+    } else {
+        using Target = std::chrono::duration<int64_t, std::nano>;
         return std::chrono::duration_cast<Target>(raw).count();
     }
 }

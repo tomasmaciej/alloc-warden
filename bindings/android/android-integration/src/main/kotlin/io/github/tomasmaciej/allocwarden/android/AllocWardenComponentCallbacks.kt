@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class AllocWardenComponentCallbacks private constructor(
     private val controller: AndroidMemoryTrimController,
@@ -13,6 +14,8 @@ class AllocWardenComponentCallbacks private constructor(
     private val onReport: ((TrimMemoryReport) -> Unit)?,
     private val onError: ((Throwable) -> Unit)?,
 ) : ComponentCallbacks2, AutoCloseable {
+    @Volatile
+    private var closed: Boolean = false
     constructor(
         controller: AndroidMemoryTrimController,
         executor: Executor,
@@ -64,16 +67,29 @@ class AllocWardenComponentCallbacks private constructor(
     }
 
     override fun close() {
+        closed = true
         ownedExecutor?.shutdown()
     }
 
     private fun dispatch(action: () -> TrimMemoryReport) {
-        executor.execute {
-            try {
-                val report = action()
-                onReport?.invoke(report)
-            } catch (t: Throwable) {
-                onError?.invoke(t)
+        if (closed) {
+            return
+        }
+        try {
+            executor.execute {
+                if (closed) {
+                    return@execute
+                }
+                try {
+                    val report = action()
+                    onReport?.invoke(report)
+                } catch (t: Throwable) {
+                    onError?.invoke(t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            if (!closed) {
+                onError?.invoke(e)
             }
         }
     }

@@ -41,16 +41,13 @@ class StopToken internal constructor(initialHandle: Long) {
             check(handle != 0L) { "StopToken is only valid during task callback execution" }
             val status = NativeBridge.nativeRegisterStopCallback(handle, adapter, out)
             checkStatus(status, "registerStopCallback")
-            NativeHandle(out[0], "StopCallback") { raw ->
+            val nativeHandle = NativeHandle(out[0], "StopCallback") { raw ->
                 NativeBridge.nativeDestroyStopCallback(raw)
             }
-        }
-        synchronized(registrations) {
-            if (rawHandle == 0L) {
-                registrationHandle.close()
-                throw IllegalStateException("StopToken is only valid during task callback execution")
+            synchronized(registrations) {
+                registrations.add(nativeHandle)
             }
-            registrations.add(registrationHandle)
+            nativeHandle
         }
         return AutoCloseable {
             synchronized(registrations) {
@@ -61,15 +58,15 @@ class StopToken internal constructor(initialHandle: Long) {
     }
 
     internal fun invalidate() {
+        lock.write {
+            rawHandle = 0L
+        }
         val dangling = synchronized(registrations) {
             val copy = registrations.toList()
             registrations.clear()
             copy
         }
         dangling.forEach { it.close() }
-        lock.write {
-            rawHandle = 0L
-        }
     }
 }
 
@@ -106,7 +103,11 @@ internal class TaskCallbackAdapter<T : Any, R>(
     }
 
     override fun onComplete(status: Int, acquireStatus: Int, callbackStatus: Int) {
-        completion.complete(decodeOutcome(status, acquireStatus, callbackStatus))
+        try {
+            completion.complete(decodeOutcome(status, acquireStatus, callbackStatus))
+        } catch (t: Throwable) {
+            completion.completeExceptionally(t)
+        }
     }
 
     @Suppress("UNCHECKED_CAST")

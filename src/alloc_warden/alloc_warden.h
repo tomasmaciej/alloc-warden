@@ -203,6 +203,7 @@ enum { AW_RESIDENT_UNAVAILABLE = 0, AW_RESIDENT_PROCESS_STATUS = 1, AW_RESIDENT_
 typedef struct aw_optional_bytes {
     uint64_t value;
     uint32_t present;
+    uint32_t reserved;
 } aw_optional_bytes;
 typedef struct aw_memory_observation {
     aw_optional_bytes resident;

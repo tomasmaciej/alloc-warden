@@ -198,6 +198,16 @@ void TaskScheduler::request_stop() {
             job->cancellation_requested = true;
         }
     }
+    struct StopCompletionGuard {
+        const std::shared_ptr<State>& state;
+        ~StopCompletionGuard() {
+            {
+                std::lock_guard lock(state->mutex);
+                state->stop_completed = true;
+            }
+            state->stop_cv.notify_all();
+        }
+    } completion_guard{state_};
     state_->changed.notify_all();
     // Dispatch without holding the scheduler lock: user stop callbacks may run inline.
     for (;;) {
@@ -217,11 +227,6 @@ void TaskScheduler::request_stop() {
     for (const auto& job : pending) {
         job->finish({TaskStatus::Cancelled, AcquireError::None, {}});
     }
-    {
-        std::lock_guard lock(state_->mutex);
-        state_->stop_completed = true;
-    }
-    state_->stop_cv.notify_all();
 }
 
 void TaskScheduler::worker(const std::shared_ptr<State>& state) {
