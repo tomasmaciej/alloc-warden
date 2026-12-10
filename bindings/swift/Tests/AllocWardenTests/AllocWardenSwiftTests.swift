@@ -596,6 +596,7 @@ final class AllocWardenSwiftTests: XCTestCase {
     func testNativeHandleConcurrentCloseWaitsForDestroyCompletion() throws {
         let destroyEntered = DispatchSemaphore(value: 0)
         let allowDestroyExit = DispatchSemaphore(value: 0)
+        defer { allowDestroyExit.signal() }
         let destroyFinished = LockedFlag(false)
         let secondCloseReturnedAfterDestroy = LockedFlag(false)
 
@@ -631,6 +632,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         }
 
         XCTAssertEqual(secondCloserStarted.wait(timeout: .now() + 5), .success)
+        Thread.sleep(forTimeInterval: 0.02)
         allowDestroyExit.signal()
 
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
@@ -641,6 +643,7 @@ final class AllocWardenSwiftTests: XCTestCase {
     func testReentrantCloseFromLoadAndDestroyDoesNotDeadlock() throws {
         // Case 1: re-entrant close() inside load()
         let manager1Box = LockedBox<ResourceManager?>(nil)
+        defer { manager1Box.set(nil) }
         let destroyCount1 = LockedCounter()
         let m1 = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         manager1Box.set(m1)
@@ -660,6 +663,7 @@ final class AllocWardenSwiftTests: XCTestCase {
 
         // Case 2: re-entrant close() inside destroy() during unload()
         let manager2Box = LockedBox<ResourceManager?>(nil)
+        defer { manager2Box.set(nil) }
         let destroyCount2 = LockedCounter()
         let m2 = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
         manager2Box.set(m2)

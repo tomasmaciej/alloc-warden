@@ -20,15 +20,17 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         defer { scheduler.close() }
 
+        let sawStopRequested = LockedFlag(true)
         let outcome: TaskOutcome<String> = try await scheduler.execute(
             resourceID: "llm",
             as: FakeEngine.self,
             priority: .high
         ) { engine, stop in
-            XCTAssertFalse(try stop.isStopRequested)
+            sawStopRequested.set(try stop.isStopRequested)
             return "generated-by-\(engine.label)"
         }
 
+        XCTAssertFalse(sawStopRequested.current)
         XCTAssertEqual(outcome.value, "generated-by-gemma")
         XCTAssertEqual(try outcome.get(), "generated-by-gemma")
     }
@@ -52,6 +54,8 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         defer { scheduler.close() }
 
+        let waitSucceeded = LockedFlag(false)
+        let stopRequestedAfterSignal = LockedFlag(false)
         let swiftTask = Task<TaskOutcome<String>, any Error> {
             try await scheduler.execute(resourceID: "llm", as: FakeEngine.self) { _, stop in
                 let reg = try stop.registerCallback {
@@ -60,8 +64,8 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                 }
                 defer { reg.close() }
                 started.signal()
-                XCTAssertEqual(stopFired.wait(timeout: .now() + 5), .success)
-                XCTAssertTrue(try stop.isStopRequested)
+                waitSucceeded.set(stopFired.wait(timeout: .now() + 5) == .success)
+                stopRequestedAfterSignal.set(try stop.isStopRequested)
                 return "should-be-cancelled"
             }
         }
@@ -75,6 +79,8 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             // Expected unified cancellation semantics.
         }
         XCTAssertTrue(sawStop.current)
+        XCTAssertTrue(waitSucceeded.current)
+        XCTAssertTrue(stopRequestedAfterSignal.current)
     }
 
     func testPreCancelledTaskDoesNotSubmitOrphanedNativeTask() async throws {
@@ -130,7 +136,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         defer { scheduler.close() }
 
-        let completedCount = try await withThrowingTaskGroup(of: Int.self) { group in
+        let results = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
             for i in 0..<64 {
                 group.addTask {
                     let outcome: TaskOutcome<Int> = try await scheduler.execute(
@@ -139,21 +145,23 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                     ) { _, _ in
                         i
                     }
-                    XCTAssertEqual(try outcome.get(), i)
-                    return 1
+                    return (i, try outcome.get())
                 }
             }
-            var total = 0
-            for try await n in group {
-                total += n
+            var collected: [(Int, Int)] = []
+            for try await pair in group {
+                collected.append(pair)
             }
-            return total
+            return collected
         }
-        XCTAssertEqual(completedCount, 64)
+        XCTAssertEqual(results.count, 64)
+        for (expected, actual) in results {
+            XCTAssertEqual(actual, expected)
+        }
     }
 
     func testCallbackExceptionPreservesCauseAndRejectsOkStatusTrick() async throws {
-        struct CustomError: Error, Equatable {
+        struct CustomError: Error, Equatable, Sendable {
             let code: Int
         }
 
@@ -244,28 +252,32 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         // 3. QueueFull when worker is busy and pending queue (size 1) is full
         let blockerStarted = DispatchSemaphore(value: 0)
         let releaseBlocker = DispatchSemaphore(value: 0)
+        defer { releaseBlocker.signal() }
+
         let blocker = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in
             blockerStarted.signal()
             _ = releaseBlocker.wait(timeout: .now() + 5)
             return 1
         }
+        defer { blocker.close() }
         XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
 
         let queued = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in 2 }
+        defer { queued.close() }
         let overflowed = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in 3 }
+        defer { overflowed.close() }
+
         let overflowOutcome = await overflowed.value()
         guard case .queueFull = overflowOutcome else {
             XCTFail("Expected .queueFull, got \(overflowOutcome)")
-            releaseBlocker.signal()
             return
         }
-        overflowed.close()
 
         releaseBlocker.signal()
-        XCTAssertEqual(try await blocker.value().get(), 1)
-        XCTAssertEqual(try await queued.value().get(), 2)
-        blocker.close()
-        queued.close()
+        let blockerOutcome = await blocker.value()
+        let queuedOutcome = await queued.value()
+        XCTAssertEqual(try blockerOutcome.get(), 1)
+        XCTAssertEqual(try queuedOutcome.get(), 2)
     }
 
     func testScheduledTaskPollAwaitBlockingTimeoutAndCancel() throws {
@@ -284,6 +296,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
 
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
         let running = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in
             entered.signal()
             _ = release.wait(timeout: .now() + 5)
@@ -367,7 +380,10 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         // 2. Re-entrant reg.close() invoked from inside onStop() must NOT self-deadlock.
         let started = DispatchSemaphore(value: 0)
         let callbackDone = DispatchSemaphore(value: 0)
+        let callbackWaitOk = LockedFlag(false)
         let regBox = LockedBox<StopCallbackRegistration?>(nil)
+        defer { regBox.set(nil) }
+
         let task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, stop in
             let reg = try stop.registerCallback {
                 regBox.get()?.close()
@@ -375,9 +391,10 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             }
             regBox.set(reg)
             started.signal()
-            XCTAssertEqual(callbackDone.wait(timeout: .now() + 5), .success)
+            callbackWaitOk.set(callbackDone.wait(timeout: .now() + 5) == .success)
             return 0
         }
+        defer { task.close() }
         XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
         XCTAssertTrue(try task.cancel())
         let cancelOutcome = await task.value()
@@ -385,7 +402,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             XCTFail("Expected .cancelled, got \(cancelOutcome)")
             return
         }
-        task.close()
+        XCTAssertTrue(callbackWaitOk.current)
     }
 
     func testSchedulerCloseDoesNotDeadlockWhenWorkerTouchesScheduler() throws {
@@ -406,9 +423,11 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         let scheduler = try manager.createScheduler(
             options: try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 8)
         )
+        let allowTouchOk = LockedFlag(false)
+        let workerSawStop = LockedFlag(false)
         let task = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, stop in
             started.signal()
-            XCTAssertEqual(allowTouch.wait(timeout: .now() + 5), .success)
+            allowTouchOk.set(allowTouch.wait(timeout: .now() + 5) == .success)
             let deadline = Date().addingTimeInterval(5)
             while !scheduler.isClosed && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.001)
@@ -420,7 +439,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
                     sawClosed.set(true)
                 }
             }
-            XCTAssertTrue(try stop.isStopRequested)
+            workerSawStop.set(try stop.isStopRequested)
             return 0
         }
 
@@ -431,7 +450,9 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         }
         allowTouch.signal()
         XCTAssertEqual(closerDone.wait(timeout: .now() + 5), .success, "scheduler.close() deadlocked")
+        XCTAssertTrue(allowTouchOk.current)
         XCTAssertTrue(sawClosed.current)
+        XCTAssertTrue(workerSawStop.current)
         task.close()
     }
 

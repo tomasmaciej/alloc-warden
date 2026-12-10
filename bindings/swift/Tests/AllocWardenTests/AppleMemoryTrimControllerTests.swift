@@ -106,6 +106,7 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         defer { manager.close() }
         let trimEntered = DispatchSemaphore(value: 0)
         let allowTrimFinish = DispatchSemaphore(value: 0)
+        defer { allowTrimFinish.signal() }
 
         try manager.register(
             id: "slow-evict",
@@ -146,6 +147,7 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertEqual(try manager.memory().budgetBytes, foregroundBudget)
 
         // Rapid concurrent BG/FG oscillation must always leave budget valid and restorable.
+        let invalidBudgetSeen = LockedFlag(false)
         let group = DispatchGroup()
         for t in 0..<2 {
             group.enter()
@@ -157,16 +159,16 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
                     } else {
                         _ = try? controller.onAppForegrounded()
                     }
-                    if let snap = try? manager.memory() {
-                        XCTAssertTrue(
-                            snap.budgetBytes == foregroundBudget
-                                || snap.budgetBytes == backgroundBudget
-                        )
+                    if let snap = try? manager.memory(),
+                       snap.budgetBytes != foregroundBudget && snap.budgetBytes != backgroundBudget
+                    {
+                        invalidBudgetSeen.set(true)
                     }
                 }
             }
         }
         XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertFalse(invalidBudgetSeen.current)
         _ = try controller.onAppForegrounded()
         XCTAssertEqual(try manager.memory().budgetBytes, foregroundBudget)
     }
@@ -309,6 +311,7 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
                 callbackFinished.signal()
             }
         )
+        defer { observerBox.set(nil) }
         observerBox.set(observer1)
         observer1.post(.warning)
         XCTAssertEqual(callbackFinished.wait(timeout: .now() + 5), .success)
@@ -318,6 +321,7 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         // 2. Concurrent target queue: closeAndDrain() waits for all enqueued work to finish.
         let workStarted = DispatchSemaphore(value: 0)
         let allowWorkEnd = DispatchSemaphore(value: 0)
+        defer { allowWorkEnd.signal() }
         let workCompleted = LockedFlag(false)
         let observer2 = AppleMemoryObserver(
             controller: controller,

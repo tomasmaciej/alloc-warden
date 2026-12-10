@@ -99,7 +99,7 @@ internal final class ResourceManagerRetention: @unchecked Sendable {
     }
 }
 
-private final class LeaseCacheBox<T: Sendable>: @unchecked Sendable {
+internal final class LeaseCacheBox<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T?
 

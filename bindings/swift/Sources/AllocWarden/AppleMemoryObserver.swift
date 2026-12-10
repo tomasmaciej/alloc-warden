@@ -98,15 +98,13 @@ public final class AppleMemoryObserver: @unchecked Sendable {
     }
 
     public func post(_ event: AppleMemoryEvent) {
-        enqueueWork { [weak self] in
-            guard let self else { return }
+        enqueueWork {
             self.runEvent(event)
         }
     }
 
     public func postForeground() {
-        enqueueWork { [weak self] in
-            guard let self else { return }
+        enqueueWork {
             self.runForeground()
         }
     }

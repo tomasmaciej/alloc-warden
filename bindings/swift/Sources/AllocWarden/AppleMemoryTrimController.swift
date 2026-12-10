@@ -170,6 +170,8 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
     /// subsequently lower the budget after returning to the foreground.
     @discardableResult
     public func onAppForegrounded() throws -> Bool {
+        // manager.memory() and manager.setBudget() never invoke user callbacks (setBudget never
+        // evicts), so holding stateLock across check-then-act is deadlock-free and atomic.
         stateLock.lock()
         defer { stateLock.unlock() }
 
