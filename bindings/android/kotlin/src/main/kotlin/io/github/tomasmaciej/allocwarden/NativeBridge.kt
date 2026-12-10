@@ -174,4 +174,30 @@ internal object NativeBridge {
         stopTokenHandle: Long,
         outRequested: BooleanArray,
     ): Int
+
+    @JvmStatic
+    external fun nativeRegisterStopCallback(
+        stopTokenHandle: Long,
+        stopCallback: Any,
+        outCallbackHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyStopCallback(callbackHandle: Long)
+
+    @JvmStatic
+    external fun nativeCalibrateMemory(
+        baselineObservation: LongArray,
+        loadingObservations: LongArray,
+        loadingCount: Int,
+        residentObservation: LongArray,
+        workingObservations: LongArray,
+        workingCount: Int,
+        floorResident: Long,
+        floorInitExtra: Long,
+        floorWorkingExtra: Long,
+        metric: Int,
+        safetyMarginPercent: Int,
+        outResult: LongArray,
+    ): Int
 }

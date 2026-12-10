@@ -2,6 +2,7 @@ package io.github.tomasmaciej.allocwarden.android
 
 import io.github.tomasmaciej.allocwarden.AllocWardenException
 import io.github.tomasmaciej.allocwarden.AllocWardenStatus
+import io.github.tomasmaciej.allocwarden.MemoryPressure
 import io.github.tomasmaciej.allocwarden.MemoryProbe
 import io.github.tomasmaciej.allocwarden.PressureOptions
 import io.github.tomasmaciej.allocwarden.PressureResult
@@ -42,7 +43,10 @@ data class TrimMemoryReport(
     val pressureResult: PressureResult?,
     val idleEvictedCount: Long,
     val budgetAdjusted: Boolean,
-)
+) {
+    val totalEvictedCount: Long
+        get() = (pressureResult?.evictedCount ?: 0L) + idleEvictedCount
+}
 
 class AndroidMemoryTrimController(
     private val manager: ResourceManager,
@@ -69,8 +73,14 @@ class AndroidMemoryTrimController(
             null
         }
 
+        val alreadyTrimmedByPressure = pressureResult != null &&
+            pressureResult.applied &&
+            pressureResult.pressure == MemoryPressure.CRITICAL &&
+            policy.pressureOptions.trimOnCritical
+
         val shouldTrim = policy.trimIdleFromLevel != null &&
-            level >= policy.trimIdleFromLevel.androidLevel
+            level >= policy.trimIdleFromLevel.androidLevel &&
+            !alreadyTrimmedByPressure
         val idleEvicted = if (shouldTrim) {
             manager.trimIdle()
         } else {
@@ -100,40 +110,43 @@ class AndroidMemoryTrimController(
             mappedLevel = TrimMemoryLevel.UI_HIDDEN,
         )
 
-    fun onAppForegrounded(): Boolean {
-        val restoreBudget = synchronized(stateLock) {
-            isBackgrounded = false
-            val saved = foregroundBudgetBytes
-            foregroundBudgetBytes = null
-            saved
-        } ?: return false
-
-        return try {
-            manager.setBudget(restoreBudget)
-            true
-        } catch (e: AllocWardenException) {
-            if (e.status == AllocWardenStatus.BUDGET_EXCEEDED) {
-                false
-            } else {
-                throw e
+    fun onAppForegrounded(): Boolean =
+        synchronized(stateLock) {
+            val saved = foregroundBudgetBytes ?: return false
+            try {
+                manager.setBudget(saved)
+                isBackgrounded = false
+                foregroundBudgetBytes = null
+                true
+            } catch (e: AllocWardenException) {
+                if (e.status == AllocWardenStatus.BUDGET_EXCEEDED) {
+                    false
+                } else {
+                    throw e
+                }
             }
         }
-    }
 
     private fun handleBackgroundTransition(
         rawLevel: Int,
         mappedLevel: TrimMemoryLevel?,
     ): TrimMemoryReport {
-        val pressureResult = if (probe != null &&
+        val activeProbe = probe
+        val pressureResult = if (activeProbe != null &&
             policy.refreshPressureFromLevel != null &&
             rawLevel >= policy.refreshPressureFromLevel.androidLevel
         ) {
-            manager.refreshPressure(probe, policy.pressureOptions)
+            manager.refreshPressure(activeProbe, policy.pressureOptions)
         } else {
             null
         }
 
-        val idleEvicted = if (policy.trimOnUiHidden) {
+        val alreadyTrimmedByPressure = pressureResult != null &&
+            pressureResult.applied &&
+            pressureResult.pressure == MemoryPressure.CRITICAL &&
+            policy.pressureOptions.trimOnCritical
+
+        val idleEvicted = if (policy.trimOnUiHidden && !alreadyTrimmedByPressure) {
             manager.trimIdle()
         } else {
             0L
@@ -152,20 +165,21 @@ class AndroidMemoryTrimController(
 
     private fun applyBackgroundBudgetIfConfigured(): Boolean {
         val targetBudget = policy.backgroundBudgetBytes ?: return false
-        synchronized(stateLock) {
-            if (!isBackgrounded) {
-                foregroundBudgetBytes = manager.memory().budgetBytes
-                isBackgrounded = true
-            }
-        }
-        return try {
-            manager.setBudget(targetBudget)
-            true
-        } catch (e: AllocWardenException) {
-            if (e.status == AllocWardenStatus.BUDGET_EXCEEDED) {
-                false
-            } else {
-                throw e
+        return synchronized(stateLock) {
+            val previousBudget = if (!isBackgrounded) manager.memory().budgetBytes else foregroundBudgetBytes
+            try {
+                manager.setBudget(targetBudget)
+                if (!isBackgrounded) {
+                    foregroundBudgetBytes = previousBudget
+                    isBackgrounded = true
+                }
+                true
+            } catch (e: AllocWardenException) {
+                if (e.status == AllocWardenStatus.BUDGET_EXCEEDED) {
+                    false
+                } else {
+                    throw e
+                }
             }
         }
     }

@@ -4,36 +4,41 @@ class ResourceLease<T : Any> internal constructor(
     private val handle: NativeHandle,
     private val resourceType: Class<T>,
 ) : AutoCloseable {
+    @Volatile
+    private var cachedResource: T? = null
+
     val isClosed: Boolean
         get() = handle.isClosed
 
-    fun get(): T {
-        val out = arrayOfNulls<Any>(1)
-        val status = handle.use { leaseHandle ->
-            NativeBridge.nativeLeaseGet(leaseHandle, out)
+    fun get(): T =
+        handle.use { leaseHandle ->
+            cachedResource?.let { return@use it }
+            val out = arrayOfNulls<Any>(1)
+            val status = NativeBridge.nativeLeaseGet(leaseHandle, out)
+            checkStatus(status, "leaseGet")
+            val raw = out[0] ?: throw AllocWardenException(
+                AllocWardenStatus.INTERNAL_ERROR,
+                "Lease returned null resource",
+            )
+            val typed = resourceType.cast(raw)
+            cachedResource = typed
+            typed
         }
-        checkStatus(status, "leaseGet")
-        val raw = out[0] ?: throw AllocWardenException(
-            AllocWardenStatus.INTERNAL_ERROR,
-            "Lease returned null resource",
-        )
-        return resourceType.cast(raw)
-    }
 
     override fun close() {
         handle.close()
+        cachedResource = null
     }
 }
 
 private class ResourceLifecycleAdapter<T : Any>(
     private val loadFn: () -> T,
     private val destroyFn: (T) -> Unit,
-) {
-    @Suppress("unused")
-    fun load(): Any = loadFn()
+) : NativeResourceAdapter {
+    override fun load(): Any = loadFn()
 
-    @Suppress("UNCHECKED_CAST", "unused")
-    fun destroy(resource: Any) {
+    @Suppress("UNCHECKED_CAST")
+    override fun destroy(resource: Any) {
         destroyFn(resource as T)
     }
 }

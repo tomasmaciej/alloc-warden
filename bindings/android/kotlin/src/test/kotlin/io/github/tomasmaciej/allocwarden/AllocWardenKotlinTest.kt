@@ -1,16 +1,33 @@
 package io.github.tomasmaciej.allocwarden
 
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AllocWardenKotlinTest {
     private data class DummyModel(val name: String)
+
+    private fun pssObservation(timestampNs: Long, pssBytes: Long): MemoryObservation =
+        MemoryObservation(
+            sampledAtNs = timestampNs,
+            residentBytes = pssBytes,
+            proportionalBytes = pssBytes,
+            peakResidentBytes = null,
+            swapBytes = null,
+            totalBytes = null,
+            availableBytes = null,
+            residentSource = ResidentMemorySource.SMAPS_ROLLUP,
+            detail = MemoryDetail.DETAILED,
+        )
 
     @Test
     fun abiVersionAndMemoryProbeWork() {
@@ -46,7 +63,19 @@ class AllocWardenKotlinTest {
     }
 
     @Test
-    fun resourceLifecycleBudgetAndEstimatesWork() {
+    fun memoryEstimateRejectsOverflow() {
+        assertFailsWith<IllegalArgumentException> {
+            MemoryEstimate(residentBytes = Long.MAX_VALUE, initializationExtraBytes = 1L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MemoryEstimate(residentBytes = Long.MAX_VALUE, workingExtraBytes = 1L)
+        }
+        val valid = MemoryEstimate(residentBytes = Long.MAX_VALUE, initializationExtraBytes = 0L)
+        assertEquals(Long.MAX_VALUE, valid.residentBytes)
+    }
+
+    @Test
+    fun resourceLifecycleBudgetEstimatesAndLeaseCachingWork() {
         val loads = AtomicInteger(0)
         val destroys = AtomicInteger(0)
 
@@ -71,15 +100,20 @@ class AllocWardenKotlinTest {
             manager.raiseEstimate("model-a", MemoryEstimate(residentBytes = 5L * 1024 * 1024))
             assertEquals(5L * 1024 * 1024, manager.estimate("model-a").residentBytes)
 
-            val modelName = manager.useLease<DummyModel, String>("model-a") { model ->
-                assertEquals(ResourceState.IN_USE, manager.state("model-a"))
-                model.name
+            val lease = manager.acquire<DummyModel>("model-a")
+            val firstRef = lease.get()
+            val secondRef = lease.get()
+            assertSame(firstRef, secondRef)
+            assertEquals("alpha", firstRef.name)
+            assertEquals(ResourceState.IN_USE, manager.state("model-a"))
+            lease.close()
+            assertFailsWith<IllegalStateException> {
+                lease.get()
             }
-            assertEquals("alpha", modelName)
+
             assertEquals(1, loads.get())
             assertEquals(ResourceState.READY, manager.state("model-a"))
 
-            // Reuse warm resource without reloading
             manager.useLease<DummyModel, Unit>("model-a") { model ->
                 assertEquals("alpha", model.name)
             }
@@ -105,7 +139,6 @@ class AllocWardenKotlinTest {
                 manager.acquire<DummyModel>("model-str")
             }
 
-            // Lease must have been released automatically so unload succeeds (not BUSY).
             assertEquals(ResourceState.READY, manager.state("model-str"))
             manager.unload("model-str")
             assertEquals(ResourceState.UNLOADED, manager.state("model-str"))
@@ -140,6 +173,32 @@ class AllocWardenKotlinTest {
     }
 
     @Test
+    fun calibrateMemoryComputesObservedAndRecommendedEstimates() {
+        val run = CalibrationRun(
+            baseline = pssObservation(10L, 100L),
+            loading = listOf(pssObservation(20L, 260L)),
+            resident = pssObservation(30L, 200L),
+            working = listOf(pssObservation(40L, 230L)),
+        )
+        val result = AllocWarden.calibrateMemory(
+            run = run,
+            floor = MemoryEstimate(residentBytes = 50L),
+            options = CalibrationOptions(metric = CalibrationMetric.PSS, safetyMarginPercent = 20),
+        )
+        assertEquals(CalibrationError.OK, result.error)
+        val observed = assertNotNull(result.observed)
+        assertEquals(MemoryEstimate(100L, 60L, 30L), observed)
+        val recommended = assertNotNull(result.recommended)
+        assertEquals(MemoryEstimate(120L, 72L, 36L), recommended)
+
+        val missing = AllocWarden.calibrateMemory(
+            run = run.copy(loading = emptyList()),
+        )
+        assertEquals(CalibrationError.MISSING_SAMPLES, missing.error)
+        assertNull(missing.recommended)
+    }
+
+    @Test
     fun loadFailureMapsToAllocWardenException() {
         AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
             manager.register<DummyModel>(
@@ -153,5 +212,28 @@ class AllocWardenKotlinTest {
             }
             assertEquals(AllocWardenStatus.LOAD_FAILED, ex.status)
         }
+    }
+
+    @Test
+    fun concurrentCloseDuringActiveCallsIsSafe() {
+        val manager = AllocWarden.createManager(32L * 1024 * 1024)
+        val start = CountDownLatch(1)
+        val threads = (1..4).map {
+            thread {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(200) {
+                    try {
+                        manager.memory()
+                    } catch (_: IllegalStateException) {
+                        return@thread
+                    }
+                }
+            }
+        }
+        start.countDown()
+        Thread.sleep(2)
+        manager.close()
+        threads.forEach { it.join(5_000) }
+        assertTrue(manager.isClosed)
     }
 }

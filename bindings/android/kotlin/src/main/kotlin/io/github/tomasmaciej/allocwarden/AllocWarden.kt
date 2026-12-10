@@ -31,4 +31,32 @@ object AllocWarden {
         }
         return MemoryProbe(handle)
     }
+
+    fun calibrateMemory(
+        run: CalibrationRun,
+        floor: MemoryEstimate = MemoryEstimate(0L),
+        options: CalibrationOptions = CalibrationOptions(),
+    ): CalibrationResult {
+        val baseline = NativeDecoders.encodeObservation(run.baseline)
+        val loading = NativeDecoders.encodeObservations(run.loading)
+        val resident = NativeDecoders.encodeObservation(run.resident)
+        val working = NativeDecoders.encodeObservations(run.working)
+        val out = LongArray(NativeDecoders.CALIBRATION_RESULT_FIELDS)
+        val status = NativeBridge.nativeCalibrateMemory(
+            baselineObservation = baseline,
+            loadingObservations = loading,
+            loadingCount = run.loading.size,
+            residentObservation = resident,
+            workingObservations = working,
+            workingCount = run.working.size,
+            floorResident = floor.residentBytes,
+            floorInitExtra = floor.initializationExtraBytes,
+            floorWorkingExtra = floor.workingExtraBytes,
+            metric = options.metric.nativeValue,
+            safetyMarginPercent = options.safetyMarginPercent,
+            outResult = out,
+        )
+        checkStatus(status, "calibrateMemory")
+        return NativeDecoders.decodeCalibrationResult(out)
+    }
 }

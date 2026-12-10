@@ -2,10 +2,14 @@ package io.github.tomasmaciej.allocwarden.android
 
 import io.github.tomasmaciej.allocwarden.AllocWarden
 import io.github.tomasmaciej.allocwarden.MemoryEstimate
+import io.github.tomasmaciej.allocwarden.MemoryPressure
 import io.github.tomasmaciej.allocwarden.PressureOptions
 import io.github.tomasmaciej.allocwarden.ResourceState
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -40,18 +44,55 @@ class AndroidMemoryTrimControllerTest {
                     ),
                 )
 
-                // RUNNING_MODERATE refreshes pressure, does not trim idle by default
                 val moderate = controller.onTrimMemory(TrimMemoryLevel.RUNNING_MODERATE.androidLevel)
                 assertEquals(TrimMemoryLevel.RUNNING_MODERATE, moderate.level)
                 assertNotNull(moderate.pressureResult)
                 assertEquals(0L, moderate.idleEvictedCount)
+                assertEquals(0L, moderate.totalEvictedCount)
                 assertEquals(ResourceState.READY, manager.state("cache"))
 
-                // RUNNING_LOW trims idle resources
                 val low = controller.onTrimMemory(TrimMemoryLevel.RUNNING_LOW.androidLevel)
                 assertEquals(TrimMemoryLevel.RUNNING_LOW, low.level)
                 assertEquals(1L, low.idleEvictedCount)
+                assertEquals(1L, low.totalEvictedCount)
                 assertEquals(1, destroys.get())
+                assertEquals(ResourceState.UNLOADED, manager.state("cache"))
+            }
+        }
+    }
+
+    @Test
+    fun criticalPressureWithTrimOnCriticalReportsTotalEvictedWithoutDoubleTrim() {
+        AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
+            AllocWarden.createMemoryProbe().use { probe ->
+                manager.register(
+                    id = "cache",
+                    estimate = MemoryEstimate(residentBytes = 2L * 1024 * 1024),
+                    load = { ByteArray(1024) },
+                    destroy = {},
+                )
+                manager.useLease<ByteArray, Unit>("cache") {}
+
+                // Huge safetyReserve forces CRITICAL pressure so refreshPressure performs the trim.
+                val controller = AndroidMemoryTrimController(
+                    manager = manager,
+                    probe = probe,
+                    policy = TrimMemoryPolicy(
+                        pressureOptions = PressureOptions(
+                            safetyReserveBytes = Long.MAX_VALUE / 2,
+                            lowHeadroomBytes = 0L,
+                            trimOnCritical = true,
+                        ),
+                    ),
+                )
+
+                val report = controller.onTrimMemory(TrimMemoryLevel.RUNNING_CRITICAL.androidLevel)
+                val pressure = assertNotNull(report.pressureResult)
+                assertTrue(pressure.applied)
+                assertEquals(MemoryPressure.CRITICAL, pressure.pressure)
+                assertEquals(1L, pressure.evictedCount)
+                assertEquals(0L, report.idleEvictedCount)
+                assertEquals(1L, report.totalEvictedCount)
                 assertEquals(ResourceState.UNLOADED, manager.state("cache"))
             }
         }
@@ -94,7 +135,9 @@ class AndroidMemoryTrimControllerTest {
     }
 
     @Test
-    fun lowMemoryDoesNotCrashWhenActiveLeaseBlocksBackgroundBudget() {
+    fun failedBackgroundBudgetDoesNotCorruptForegroundRestoreState() {
+        // HIGH-02 regression: if setBudget(backgroundBudget) fails with BUDGET_EXCEEDED,
+        // subsequent manual budget changes must not be overwritten by onAppForegrounded().
         AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
             manager.register(
                 id = "active",
@@ -116,6 +159,46 @@ class AndroidMemoryTrimControllerTest {
                 assertFalse(report.budgetAdjusted)
                 assertEquals(32L * 1024 * 1024, manager.memory().budgetBytes)
             }
+
+            manager.setBudget(48L * 1024 * 1024)
+            assertFalse(controller.onAppForegrounded())
+            assertEquals(48L * 1024 * 1024, manager.memory().budgetBytes)
+        }
+    }
+
+    @Test
+    fun concurrentBackgroundAndForegroundTransitionsPreserveConsistentBudget() {
+        // HIGH-02 regression: interleaving background/foreground calls across threads
+        // must never leave foreground state stuck with the background budget.
+        val foregroundBudget = 64L * 1024 * 1024
+        val backgroundBudget = 16L * 1024 * 1024
+
+        AllocWarden.createManager(foregroundBudget).use { manager ->
+            val controller = AndroidMemoryTrimController(
+                manager = manager,
+                probe = null,
+                policy = TrimMemoryPolicy(backgroundBudgetBytes = backgroundBudget),
+            )
+
+            val start = CountDownLatch(1)
+            val threads = (1..4).map { idx ->
+                thread {
+                    start.await(5, TimeUnit.SECONDS)
+                    repeat(200) {
+                        if (idx % 2 == 0) {
+                            controller.onAppBackgrounded()
+                        } else {
+                            controller.onAppForegrounded()
+                        }
+                    }
+                }
+            }
+            start.countDown()
+            threads.forEach { it.join(5_000) }
+
+            // Finalize in foreground: budget must always return to foregroundBudget.
+            controller.onAppForegrounded()
+            assertEquals(foregroundBudget, manager.memory().budgetBytes)
         }
     }
 }

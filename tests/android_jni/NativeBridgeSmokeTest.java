@@ -14,12 +14,16 @@ public final class NativeBridgeSmokeTest {
     private static final int AW_RESOURCE_READY = 1;
     private static final int AW_RESOURCE_IN_USE = 2;
     private static final int AW_MEMORY_DETAILED = 1;
+    private static final int AW_RESIDENT_SMAPS_ROLLUP = 2;
     private static final int AW_PRIORITY_NORMAL = 1;
     private static final int AW_PRIORITY_HIGH = 2;
     private static final int AW_TASK_COMPLETED = 0;
     private static final int AW_TASK_CANCELLED = 1;
+    private static final int AW_CALIBRATION_PSS = 0;
+    private static final int AW_CALIBRATION_OK = 0;
     private static final int OBSERVATION_FIELDS = 15;
     private static final int PRESSURE_RESULT_FIELDS = 22;
+    private static final int CALIBRATION_RESULT_FIELDS = 9;
 
     private NativeBridgeSmokeTest() {}
 
@@ -31,6 +35,16 @@ public final class NativeBridgeSmokeTest {
 
     private static void requireStatus(int status, String operation) {
         require(status == AW_OK, operation + " failed with status " + status);
+    }
+
+    private static long[] makePssObservation(long timestampNs, long pssBytes) {
+        long[] obs = new long[OBSERVATION_FIELDS];
+        obs[0] = timestampNs;
+        obs[3] = pssBytes;
+        obs[4] = 1L;
+        obs[13] = AW_RESIDENT_SMAPS_ROLLUP;
+        obs[14] = AW_MEMORY_DETAILED;
+        return obs;
     }
 
     private static final class TestLifecycleAdapter {
@@ -56,6 +70,8 @@ public final class NativeBridgeSmokeTest {
     private static final class TestTaskCallback {
         final String expectedPayload;
         final AtomicBoolean ran = new AtomicBoolean(false);
+        final CountDownLatch completed = new CountDownLatch(1);
+        final AtomicInteger completedStatus = new AtomicInteger(-1);
 
         TestTaskCallback(String expectedPayload) {
             this.expectedPayload = expectedPayload;
@@ -70,28 +86,46 @@ public final class NativeBridgeSmokeTest {
             ran.set(true);
             return AW_OK;
         }
+
+        public void onComplete(int status, int acquireStatus, int callbackStatus) {
+            completedStatus.set(status);
+            completed.countDown();
+        }
+    }
+
+    private static final class TestStopCallback {
+        final CountDownLatch stopFired;
+
+        TestStopCallback(CountDownLatch stopFired) {
+            this.stopFired = stopFired;
+        }
+
+        public void onStop() {
+            stopFired.countDown();
+        }
     }
 
     private static final class CancellableTaskCallback {
         final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch stopFired = new CountDownLatch(1);
         final AtomicBoolean observedStop = new AtomicBoolean(false);
 
         public int execute(Object resource, long stopTokenHandle) {
-            started.countDown();
-            boolean[] stopRequested = new boolean[1];
-            for (int i = 0; i < 1000; ++i) {
+            long[] cbHandle = new long[1];
+            requireStatus(NativeBridge.nativeRegisterStopCallback(
+                              stopTokenHandle, new TestStopCallback(stopFired), cbHandle),
+                          "register stop callback");
+            try {
+                started.countDown();
+                require(stopFired.await(5, TimeUnit.SECONDS), "stop callback did not fire");
+                boolean[] stopRequested = new boolean[1];
                 requireStatus(NativeBridge.nativeStopRequested(stopTokenHandle, stopRequested),
-                              "poll stop requested");
-                if (stopRequested[0]) {
-                    observedStop.set(true);
-                    return AW_OK;
-                }
-                try {
-                    Thread.sleep(2);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
+                              "check stop requested");
+                observedStop.set(stopRequested[0]);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                NativeBridge.nativeDestroyStopCallback(cbHandle[0]);
             }
             return AW_OK;
         }
@@ -134,6 +168,22 @@ public final class NativeBridgeSmokeTest {
                         == AW_INVALID_ARGUMENT,
                 "invalid memory detail must be rejected");
         require(observation[0] == 0, "failed sample must clear its output");
+
+        // Calibration over JNI
+        long[] calResult = new long[CALIBRATION_RESULT_FIELDS];
+        requireStatus(NativeBridge.nativeCalibrateMemory(
+                          makePssObservation(10L, 100L),
+                          makePssObservation(20L, 250L), 1,
+                          makePssObservation(30L, 200L),
+                          makePssObservation(40L, 230L), 1,
+                          0L, 0L, 0L, AW_CALIBRATION_PSS, 20, calResult),
+                      "calibrate memory");
+        require(calResult[0] == AW_CALIBRATION_OK, "calibration must succeed");
+        require(calResult[1] == 1 && calResult[2] == 1, "observed and recommended must exist");
+        require(calResult[3] == 100L && calResult[4] == 50L && calResult[5] == 30L,
+                "unexpected observed calibration");
+        require(calResult[6] == 120L && calResult[7] == 60L && calResult[8] == 36L,
+                "unexpected recommended calibration");
 
         long[] snapshot = new long[3];
         requireStatus(NativeBridge.nativeGetMemory(managerHandle[0], snapshot), "get memory");
@@ -213,7 +263,7 @@ public final class NativeBridgeSmokeTest {
                       "get ready state");
         require(state[0] == AW_RESOURCE_READY, "released resource must remain ready");
 
-        // Scheduler & cancellation over JNI
+        // Scheduler, onComplete & stop callback over JNI
         long[] schedulerHandle = new long[1];
         requireStatus(NativeBridge.nativeCreateScheduler(managerHandle[0], 2, 16, schedulerHandle),
                       "create scheduler");
@@ -225,6 +275,9 @@ public final class NativeBridgeSmokeTest {
                           schedulerHandle[0], "model-a", AW_PRIORITY_HIGH, taskCallback,
                           taskHandle),
                       "submit task");
+        require(taskCallback.completed.await(5, TimeUnit.SECONDS), "onComplete did not fire");
+        require(taskCallback.completedStatus.get() == AW_TASK_COMPLETED,
+                "onComplete reported unexpected status");
         int[] taskResult = new int[3];
         requireStatus(NativeBridge.nativeTaskWait(taskHandle[0], -1L, taskResult), "wait task");
         require(taskResult[0] == AW_TASK_COMPLETED, "task must complete");
@@ -245,7 +298,7 @@ public final class NativeBridgeSmokeTest {
         requireStatus(NativeBridge.nativeTaskWait(cancelTaskHandle[0], -1L, taskResult),
                       "wait cancelled task");
         require(taskResult[0] == AW_TASK_CANCELLED, "task must report cancelled");
-        require(cancellable.observedStop.get(), "running task must observe stop token");
+        require(cancellable.observedStop.get(), "running task must observe stop callback");
         NativeBridge.nativeDestroyTask(cancelTaskHandle[0]);
 
         requireStatus(NativeBridge.nativeUnloadResource(managerHandle[0], "model-a"),

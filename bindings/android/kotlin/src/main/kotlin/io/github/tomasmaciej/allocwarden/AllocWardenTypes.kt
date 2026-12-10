@@ -116,6 +116,30 @@ enum class TaskStatus(internal val nativeValue: Int) {
     }
 }
 
+enum class CalibrationMetric(internal val nativeValue: Int) {
+    PSS(0),
+    RSS(1),
+}
+
+enum class CalibrationError(internal val nativeValue: Int) {
+    OK(0),
+    MISSING_SAMPLES(1),
+    MISSING_METRIC(2),
+    INCONSISTENT_SOURCE(3),
+    INVALID_CHRONOLOGY(4),
+    OVERFLOW(5),
+    INVALID_METRIC(6);
+
+    companion object {
+        internal fun fromNative(value: Int): CalibrationError =
+            entries.firstOrNull { it.nativeValue == value }
+                ?: throw AllocWardenException(
+                    AllocWardenStatus.INTERNAL_ERROR,
+                    "Unexpected native calibration error: $value",
+                )
+    }
+}
+
 data class MemoryEstimate(
     val residentBytes: Long,
     val initializationExtraBytes: Long = 0L,
@@ -125,6 +149,9 @@ data class MemoryEstimate(
         require(residentBytes >= 0L) { "residentBytes must be non-negative" }
         require(initializationExtraBytes >= 0L) { "initializationExtraBytes must be non-negative" }
         require(workingExtraBytes >= 0L) { "workingExtraBytes must be non-negative" }
+        require(maxOf(initializationExtraBytes, workingExtraBytes) <= Long.MAX_VALUE - residentBytes) {
+            "MemoryEstimate sum exceeds Long.MAX_VALUE"
+        }
     }
 }
 
@@ -183,6 +210,28 @@ data class SchedulerOptions(
     }
 }
 
+data class CalibrationOptions(
+    val metric: CalibrationMetric = CalibrationMetric.PSS,
+    val safetyMarginPercent: Int = 20,
+) {
+    init {
+        require(safetyMarginPercent >= 0) { "safetyMarginPercent must be non-negative" }
+    }
+}
+
+data class CalibrationRun(
+    val baseline: MemoryObservation,
+    val loading: List<MemoryObservation>,
+    val resident: MemoryObservation,
+    val working: List<MemoryObservation>,
+)
+
+data class CalibrationResult(
+    val error: CalibrationError,
+    val observed: MemoryEstimate?,
+    val recommended: MemoryEstimate?,
+)
+
 sealed class TaskOutcome<out R> {
     data class Completed<out R>(val value: R) : TaskOutcome<R>()
     data object Cancelled : TaskOutcome<Nothing>()
@@ -202,9 +251,44 @@ internal object NativeDecoders {
     const val MEMORY_ESTIMATE_FIELDS = 3
     const val ADMISSION_SNAPSHOT_FIELDS = 3
     const val TASK_RESULT_FIELDS = 3
+    const val CALIBRATION_RESULT_FIELDS = 9
 
     private fun decodeOptional(value: Long, present: Long): Long? =
         if (present != 0L) value else null
+
+    private fun encodeOptional(value: Long?, dest: LongArray, offset: Int) {
+        if (value != null) {
+            require(value >= 0L) { "Memory byte count must be non-negative" }
+            dest[offset] = value
+            dest[offset + 1] = 1L
+        } else {
+            dest[offset] = 0L
+            dest[offset + 1] = 0L
+        }
+    }
+
+    fun encodeObservation(observation: MemoryObservation, dest: LongArray, offset: Int = 0) {
+        dest[offset + 0] = observation.sampledAtNs
+        encodeOptional(observation.residentBytes, dest, offset + 1)
+        encodeOptional(observation.proportionalBytes, dest, offset + 3)
+        encodeOptional(observation.peakResidentBytes, dest, offset + 5)
+        encodeOptional(observation.swapBytes, dest, offset + 7)
+        encodeOptional(observation.totalBytes, dest, offset + 9)
+        encodeOptional(observation.availableBytes, dest, offset + 11)
+        dest[offset + 13] = observation.residentSource.nativeValue.toLong()
+        dest[offset + 14] = observation.detail.nativeValue.toLong()
+    }
+
+    fun encodeObservation(observation: MemoryObservation): LongArray =
+        LongArray(OBSERVATION_FIELDS).also { encodeObservation(observation, it, 0) }
+
+    fun encodeObservations(observations: List<MemoryObservation>): LongArray {
+        val out = LongArray(observations.size * OBSERVATION_FIELDS)
+        observations.forEachIndexed { index, obs ->
+            encodeObservation(obs, out, index * OBSERVATION_FIELDS)
+        }
+        return out
+    }
 
     fun decodeObservation(raw: LongArray, offset: Int = 0): MemoryObservation =
         MemoryObservation(
@@ -242,6 +326,33 @@ internal object NativeDecoders {
             admission = admission,
             evictedCount = raw[6],
             observation = decodeObservation(raw, offset = 7),
+        )
+    }
+
+    fun decodeCalibrationResult(raw: LongArray): CalibrationResult {
+        val error = CalibrationError.fromNative(raw[0].toInt())
+        val observed = if (raw[1] != 0L) {
+            MemoryEstimate(
+                residentBytes = raw[3],
+                initializationExtraBytes = raw[4],
+                workingExtraBytes = raw[5],
+            )
+        } else {
+            null
+        }
+        val recommended = if (raw[2] != 0L) {
+            MemoryEstimate(
+                residentBytes = raw[6],
+                initializationExtraBytes = raw[7],
+                workingExtraBytes = raw[8],
+            )
+        } else {
+            null
+        }
+        return CalibrationResult(
+            error = error,
+            observed = observed,
+            recommended = recommended,
         )
     }
 }

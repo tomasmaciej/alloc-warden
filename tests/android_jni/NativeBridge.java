@@ -82,4 +82,17 @@ public final class NativeBridge {
     public static native int nativeTaskWait(long taskHandle, long timeoutMs, int[] outResult);
 
     public static native int nativeStopRequested(long stopTokenHandle, boolean[] outRequested);
+
+    public static native int nativeRegisterStopCallback(long stopTokenHandle, Object stopCallback,
+                                                         long[] outCallbackHandle);
+
+    public static native void nativeDestroyStopCallback(long callbackHandle);
+
+    public static native int nativeCalibrateMemory(long[] baselineObservation,
+                                                    long[] loadingObservations, int loadingCount,
+                                                    long[] residentObservation,
+                                                    long[] workingObservations, int workingCount,
+                                                    long floorResident, long floorInitExtra,
+                                                    long floorWorkingExtra, int metric,
+                                                    int safetyMarginPercent, long[] outResult);
 }

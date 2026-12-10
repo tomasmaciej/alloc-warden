@@ -3,7 +3,10 @@ package io.github.tomasmaciej.allocwarden
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -48,8 +51,10 @@ class TaskSchedulerCoroutineTest {
     }
 
     @Test
-    fun coroutineCancellationPropagatesToNativeStopToken() = runBlocking {
+    fun coroutineCancellationPropagatesViaNativeStopCallback() = runBlocking {
         val started = CountDownLatch(1)
+        val stopTriggered = CountDownLatch(1)
+        val finished = CountDownLatch(1)
         val sawStop = AtomicBoolean(false)
 
         AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
@@ -64,11 +69,14 @@ class TaskSchedulerCoroutineTest {
                 .use { scheduler ->
                     val deferred = async(Dispatchers.Default) {
                         scheduler.execute<FakeEngine, Unit>("llm") { _, stop ->
-                            started.countDown()
-                            while (!stop.isStopRequested) {
-                                Thread.sleep(2)
+                            stop.registerCallback {
+                                stopTriggered.countDown()
+                            }.use {
+                                started.countDown()
+                                assertTrue(stopTriggered.await(5, TimeUnit.SECONDS))
+                                sawStop.set(stop.isStopRequested)
+                                finished.countDown()
                             }
-                            sawStop.set(true)
                         }
                     }
 
@@ -78,10 +86,105 @@ class TaskSchedulerCoroutineTest {
                     assertFailsWith<CancellationException> {
                         deferred.await()
                     }
+                    assertTrue(finished.await(5, TimeUnit.SECONDS))
                     assertTrue(sawStop.get())
 
-                    // After cancellation completes, resource must be released back to READY.
+                    // Wait briefly for the worker thread to release its lease after callback return.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (manager.state("llm") != ResourceState.READY && System.nanoTime() < deadline) {
+                        Thread.sleep(1)
+                    }
                     assertEquals(ResourceState.READY, manager.state("llm"))
+                }
+        }
+    }
+
+    @Test
+    fun preCancelledCoroutineDoesNotSubmitOrphanedNativeTask() = runBlocking {
+        val executed = AtomicInteger(0)
+
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("pre-cancel") },
+                destroy = {},
+            )
+
+            manager.createScheduler().use { scheduler ->
+                val job = async(Dispatchers.Default) {
+                    cancel()
+                    scheduler.execute<FakeEngine, Unit>("llm") { _, _ ->
+                        executed.incrementAndGet()
+                    }
+                }
+                assertFailsWith<CancellationException> {
+                    job.await()
+                }
+                // Submit a fence task to ensure nothing else was queued before it.
+                val fence = scheduler.execute<FakeEngine, String>("llm") { engine, _ -> engine.tag }
+                assertIs<TaskOutcome.Completed<String>>(fence)
+                assertEquals(0, executed.get())
+            }
+        }
+    }
+
+    @Test
+    fun highConcurrencyAwaitDoesNotStarveOrDeadlockDispatchersIo() = runBlocking {
+        // CRIT-03 regression: 128 concurrent execute() coroutines (> default 64 Dispatchers.IO
+        // threads) whose callbacks perform work on Dispatchers.IO must complete without deadlock.
+        AllocWarden.createManager(64L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("io-stress") },
+                destroy = {},
+            )
+
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 2, maxPendingTasks = 256))
+                .use { scheduler ->
+                    val jobs = (1..128).map { index ->
+                        async(Dispatchers.Default) {
+                            scheduler.execute<FakeEngine, Int>("llm") { _, _ ->
+                                runBlocking {
+                                    withContext(Dispatchers.IO) {
+                                        index * 2
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val outcomes = jobs.awaitAll()
+                    assertEquals(128, outcomes.size)
+                    outcomes.forEachIndexed { idx, outcome ->
+                        val completed = assertIs<TaskOutcome.Completed<Int>>(outcome)
+                        assertEquals((idx + 1) * 2, completed.value)
+                    }
+                }
+        }
+    }
+
+    @Test
+    fun fireAndForgetRejectedTasksDoNotLeakGlobalRefs() = runBlocking {
+        // CRIT-02 regression: thousands of fire-and-forget tasks failing acquire() with early
+        // handle close must clean up their JNI context deterministically via context_destroy.
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "fence",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("fence") },
+                destroy = {},
+            )
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 2, maxPendingTasks = 256))
+                .use { scheduler ->
+                    repeat(5_000) {
+                        val task = scheduler.submit<FakeEngine, Unit>("missing-resource") { _, _ -> }
+                        task.close()
+                    }
+                    val fence = scheduler.execute<FakeEngine, String>("fence") { engine, _ -> engine.tag }
+                    val completed = assertIs<TaskOutcome.Completed<String>>(fence)
+                    assertEquals("fence", completed.value)
                 }
         }
     }
@@ -103,8 +206,8 @@ class TaskSchedulerCoroutineTest {
 
                 val failed = assertIs<TaskOutcome.Failed>(outcome)
                 assertEquals(AllocWardenStatus.INTERNAL_ERROR, failed.status)
-                assertIs<IllegalArgumentException>(failed.cause)
-                assertEquals("bad prompt", failed.cause.message)
+                val cause = assertIs<IllegalArgumentException>(failed.cause)
+                assertEquals("bad prompt", cause.message)
             }
         }
     }
@@ -140,8 +243,12 @@ class TaskSchedulerCoroutineTest {
             }
         }
 
+        val token = assertNotNull(leaked)
         assertFailsWith<IllegalStateException> {
-            assertNotNull(leaked).isStopRequested
+            token.isStopRequested
+        }
+        assertFailsWith<IllegalStateException> {
+            token.registerCallback {}
         }
     }
 
