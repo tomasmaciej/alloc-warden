@@ -39,6 +39,8 @@ val nativeLibDirProvider = providers.systemProperty("allocWarden.nativeLibDir")
             val candidates = listOf(
                 file("../../../build/debug"),
                 file("../../../build/release"),
+                file("../../../build/shared"),
+                file("../../../build/android-host"),
             )
             candidates.firstOrNull { dir ->
                 File(dir, "liballoc_warden_android.so").exists() ||

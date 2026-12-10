@@ -1,0 +1,146 @@
+name: C++ Core & Shared C ABI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  format-check:
+    name: C/C++ Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-format
+      - name: Check C/C++ formatting
+        run: |
+          cmake -S . -B build/format -G Ninja \
+            -DALLOC_WARDEN_BUILD_TESTS=OFF -DALLOC_WARDEN_INSTALL=OFF
+          cmake --build build/format --target format-check
+
+  linux-cpp:
+    name: Linux C++ (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [clang, gcc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang g++
+      - name: Build and test presets (Clang)
+        if: matrix.compiler == 'clang'
+        run: |
+          for preset in debug release sanitizers tsan; do
+            echo "=== Preset: ${preset} ==="
+            cmake --preset "${preset}"
+            cmake --build --preset "${preset}"
+            ASAN_OPTIONS=detect_leaks=1 ctest --preset "${preset}" --output-on-failure
+          done
+      - name: Build and test benchmarks smoke (Clang)
+        if: matrix.compiler == 'clang'
+        run: |
+          cmake -S . -B build/bench-clang -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_BENCHMARKS=ON \
+            -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/bench-clang
+          ctest --test-dir build/bench-clang -L benchmark --output-on-failure
+      - name: Build and test Debug/Release/Sanitizers/TSan/Benchmarks (GCC)
+        if: matrix.compiler == 'gcc'
+        run: |
+          cmake -S . -B build/gcc-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/gcc-debug
+          ctest --test-dir build/gcc-debug --output-on-failure
+
+          cmake -S . -B build/gcc-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_BENCHMARKS=ON \
+            -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/gcc-release
+          ctest --test-dir build/gcc-release --output-on-failure
+
+          cmake -S . -B build/gcc-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_ENABLE_SANITIZERS=ON \
+            -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/gcc-asan
+          ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-asan --output-on-failure
+
+          cmake -S . -B build/gcc-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_ENABLE_TSAN=ON \
+            -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/gcc-tsan
+          ctest --test-dir build/gcc-tsan --output-on-failure
+
+  linux-shared-install:
+    name: Linux Shared C ABI, ELF Exports & Install
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ binutils pkg-config
+      - name: Build and test shared C ABI
+        run: |
+          cmake -S . -B build/shared -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_SHARED=ON \
+            -DALLOC_WARDEN_INSTALL=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
+          cmake --build build/shared
+          ctest --test-dir build/shared --output-on-failure
+      - name: Verify strict ELF dynamic exports (32 aw_* symbols, 0 leaked)
+        run: |
+          lib="build/shared/liballoc_warden_c.so"
+          leaked="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 !~ /^aw_/')"
+          if [ -n "$leaked" ]; then
+            echo "Leaked symbols in $lib:"
+            echo "$leaked"
+            exit 1
+          fi
+          count="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^aw_/' | wc -l)"
+          echo "Exported aw_* symbols: $count"
+          test "$count" -eq 32
+      - name: Verify install, SONAME, pkg-config, and find_package consumer
+        run: |
+          prefix="/tmp/aw-install"
+          rm -rf "$prefix" /tmp/aw-consumer-build /tmp/aw-pkgconfig-c
+          cmake --install build/shared --prefix "$prefix"
+
+          readelf -d "$prefix"/lib*/liballoc_warden_c.so | grep -q 'SONAME.*liballoc_warden_c\.so\.1'
+
+          pc_dir="$(dirname "$(find "$prefix" -name alloc_warden.pc | head -n 1)")"
+          PKG_CONFIG_PATH="$pc_dir" pkg-config --validate alloc_warden
+          PKG_CONFIG_PATH="$pc_dir" pkg-config --validate alloc_warden_c
+          pc_libdir="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --variable=libdir alloc_warden_c)"
+          # shellcheck disable=SC2046
+          gcc -std=c11 tests/package_consumer/main.c \
+            $(PKG_CONFIG_PATH="$pc_dir" pkg-config --cflags --libs alloc_warden_c) \
+            -Wl,-rpath,"$pc_libdir" -o /tmp/aw-pkgconfig-c
+          /tmp/aw-pkgconfig-c
+
+          cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
+            -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build /tmp/aw-consumer-build
+          /tmp/aw-consumer-build/use_cpp
+          /tmp/aw-consumer-build/use_c

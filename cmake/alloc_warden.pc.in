@@ -1,4 +1,4 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=@ALLOC_WARDEN_PC_PREFIX@
 exec_prefix=${prefix}
 libdir=@ALLOC_WARDEN_PC_LIBDIR@
 includedir=@ALLOC_WARDEN_PC_INCLUDEDIR@

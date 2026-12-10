@@ -1,0 +1,82 @@
+name: Cross-Platform (macOS & Windows)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (AppleClang, Shared C ABI & Install)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+      - name: Build, test, install, and verify find_package consumer
+        run: |
+          cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_SHARED=ON \
+            -DALLOC_WARDEN_BUILD_BENCHMARKS=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF \
+            -DALLOC_WARDEN_INSTALL=ON
+          cmake --build build/macos
+          ctest --test-dir build/macos --output-on-failure
+
+          prefix="/tmp/aw-install-macos"
+          rm -rf "$prefix" /tmp/aw-consumer-build
+          cmake --install build/macos --prefix "$prefix"
+
+          cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
+            -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build /tmp/aw-consumer-build
+          /tmp/aw-consumer-build/use_cpp
+          /tmp/aw-consumer-build/use_c
+
+  windows-msvc:
+    name: Windows (MSVC x64, Shared C ABI & Install)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build and test with MSVC + Ninja
+        shell: pwsh
+        run: |
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_TESTING=ON -DALLOC_WARDEN_BUILD_SHARED=ON `
+            -DALLOC_WARDEN_BUILD_BENCHMARKS=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF `
+            -DALLOC_WARDEN_INSTALL=ON
+          cmake --build build/windows
+          ctest --test-dir build/windows --output-on-failure
+      - name: Verify install and find_package consumer
+        shell: pwsh
+        run: |
+          $prefix = "C:/aw-install"
+          if (Test-Path $prefix) { Remove-Item -Recurse -Force $prefix }
+          if (Test-Path C:/aw-consumer-build) { Remove-Item -Recurse -Force C:/aw-consumer-build }
+
+          cmake --install build/windows --prefix $prefix
+
+          cmake -S tests/package_consumer -B C:/aw-consumer-build -G Ninja `
+            -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build C:/aw-consumer-build
+
+          $env:PATH = "$prefix/bin;$env:PATH"
+          & C:/aw-consumer-build/use_cpp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & C:/aw-consumer-build/use_c.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

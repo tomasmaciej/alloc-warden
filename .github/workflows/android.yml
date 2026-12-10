@@ -1,0 +1,126 @@
+name: Android JNI, Kotlin & NDK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-jni-kotlin:
+    name: Linux JNI Smoke, Kotlin & Android Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.7.1'
+      - name: Install native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang binutils
+      - name: Build and run mandatory desktop JNI smoke test
+        run: |
+          cmake --preset debug
+          cmake --build --preset debug
+          ctest --preset debug -R '^android_jni_smoke$' --no-tests=error --output-on-failure
+      - name: Build standalone bindings/android/CMakeLists.txt and verify ELF exports
+        run: |
+          cmake -S bindings/android -B build/android-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/android-host
+          lib="build/android-host/liballoc_warden_android.so"
+          leaked="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 !~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/')"
+          if [ -n "$leaked" ]; then
+            echo "Leaked symbols in $lib:"
+            echo "$leaked"
+            exit 1
+          fi
+          count="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/' | wc -l)"
+          echo "Exported JNI symbols: $count"
+          test "$count" -eq 33
+      - name: Run Kotlin & android-integration tests and verify JAR packaging
+        env:
+          ALLOC_WARDEN_NATIVE_LIB_DIR: ${{ github.workspace }}/build/android-host
+        run: |
+          if [ -x bindings/android/kotlin/gradlew ]; then
+            (cd bindings/android/kotlin && ./gradlew clean test jar --no-daemon)
+          else
+            gradle -p bindings/android/kotlin clean test jar --no-daemon
+          fi
+
+          jar tf bindings/android/kotlin/build/libs/alloc-warden-kotlin-*.jar \
+            | grep -q '^META-INF/proguard/alloc-warden\.pro$'
+
+          if jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
+            | grep -q '^android/'; then
+            echo "Android compileOnly stubs leaked into android-integration JAR!"
+            exit 1
+          fi
+          jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
+            | grep -q 'AllocWardenComponentCallbacks\.class$'
+
+  android-ndk:
+    name: Android NDK Cross-Compile (arm64-v8a & armeabi-v7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Cross-compile and verify ELF symbols & 16 KB page alignment
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_HOME:-}" ]; then
+            NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Using Android NDK: ${NDK_DIR}"
+          test -n "$NDK_DIR"
+          test -f "$NDK_DIR/build/cmake/android.toolchain.cmake"
+
+          TOOLCHAIN_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for abi in arm64-v8a armeabi-v7a; do
+            echo "=== Building Android ABI: ${abi} ==="
+            cmake -S bindings/android -B "build/android-${abi}" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${abi}" \
+              -DANDROID_PLATFORM=android-24 \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build/android-${abi}"
+
+            lib="build/android-${abi}/liballoc_warden_android.so"
+            leaked="$("$TOOLCHAIN_BIN/llvm-nm" -D --defined-only "$lib" | awk '$2 != "A" && $3 !~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/')"
+            if [ -n "$leaked" ]; then
+              echo "Leaked symbols in ${lib}:"
+              echo "$leaked"
+              exit 1
+            fi
+            count="$("$TOOLCHAIN_BIN/llvm-nm" -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/' | wc -l)"
+            echo "${abi} exported JNI symbols: ${count}"
+            test "$count" -eq 33
+          done
+
+          # Verify 16 KB ELF LOAD segment alignment on arm64-v8a (Android 15+ requirement).
+          aligns="$("$TOOLCHAIN_BIN/llvm-readelf" -l build/android-arm64-v8a/liballoc_warden_android.so | awk '$1 == "LOAD" { print $NF }')"
+          test -n "$aligns"
+          for a in $aligns; do
+            dec=$((a))
+            echo "arm64-v8a LOAD alignment: $a ($dec bytes)"
+            if [ "$dec" -lt 16384 ]; then
+              echo "LOAD segment alignment $a is below 16 KB!"
+              exit 1
+            fi
+          done

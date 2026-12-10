@@ -26,9 +26,8 @@ dependencies {
 }
 
 java {
-    toolchain {
-        languageVersion.set(JavaLanguageVersion.of(17))
-    }
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
 }
 
 kotlin {
@@ -38,33 +37,32 @@ kotlin {
     }
 }
 
-tasks.withType<JavaCompile>().configureEach {
-    options.release.set(17)
-}
+val nativeLibDirProvider = providers.systemProperty("allocWarden.nativeLibDir")
+    .orElse(providers.environmentVariable("ALLOC_WARDEN_NATIVE_LIB_DIR"))
+    .orElse(
+        provider {
+            val repoRoot = layout.projectDirectory.dir("../../..").asFile
+            val candidates = listOf(
+                File(repoRoot, "build/debug"),
+                File(repoRoot, "build/release"),
+                File(repoRoot, "build/shared"),
+                File(repoRoot, "build/android-host"),
+            )
+            candidates.firstOrNull { dir ->
+                dir.isDirectory && (
+                    File(dir, "liballoc_warden_android.so").isFile ||
+                        File(dir, "liballoc_warden_android.dylib").isFile ||
+                        File(dir, "alloc_warden_android.dll").isFile
+                    )
+            }?.absolutePath ?: File(repoRoot, "build/debug").absolutePath
+        }
+    )
 
 tasks.test {
     useJUnitPlatform()
-
-    val configuredDir = System.getenv("ALLOC_WARDEN_NATIVE_LIB_DIR")
-        ?: providers.gradleProperty("allocWardenNativeLibDir").orNull
-    val repoRoot = layout.projectDirectory.dir("../../..").asFile
-    val candidates = buildList {
-        if (!configuredDir.isNullOrBlank()) {
-            add(file(configuredDir))
-        }
-        add(File(repoRoot, "build/debug"))
-        add(File(repoRoot, "build/release"))
-        add(File(repoRoot, "build/shared"))
-    }
-    val nativeDir = candidates.firstOrNull { dir ->
-        dir.isDirectory && (
-            File(dir, "liballoc_warden_android.so").isFile ||
-                File(dir, "liballoc_warden_android.dylib").isFile ||
-                File(dir, "alloc_warden_android.dll").isFile
-            )
-    }
-    if (nativeDir != null) {
-        systemProperty("java.library.path", nativeDir.absolutePath)
+    systemProperty("java.library.path", nativeLibDirProvider.get())
+    if (JavaVersion.current() >= JavaVersion.VERSION_24) {
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
     }
     testLogging {
         events("passed", "skipped", "failed")
