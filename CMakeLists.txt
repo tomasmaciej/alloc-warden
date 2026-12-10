@@ -2,9 +2,16 @@ cmake_minimum_required(VERSION 3.24)
 project(AllocWarden VERSION 0.1.0 LANGUAGES C CXX)
 
 option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
+option(ALLOC_WARDEN_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang)" OFF)
+option(ALLOC_WARDEN_BUILD_SHARED "Build AllocWarden as a shared library" OFF)
 
 find_package(Threads REQUIRED)
-add_library(alloc_warden STATIC
+if(ALLOC_WARDEN_BUILD_SHARED)
+    set(ALLOC_WARDEN_LIBRARY_TYPE SHARED)
+else()
+    set(ALLOC_WARDEN_LIBRARY_TYPE STATIC)
+endif()
+add_library(alloc_warden ${ALLOC_WARDEN_LIBRARY_TYPE}
     src/alloc_warden/alloc_warden.cpp
     src/alloc_warden/memory_governor.cpp
     src/alloc_warden/resource_manager.cpp
@@ -23,10 +30,20 @@ target_compile_features(alloc_warden PUBLIC cxx_std_20)
 target_include_directories(alloc_warden PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
 target_link_libraries(alloc_warden PUBLIC Threads::Threads)
 set_target_properties(alloc_warden PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+if(ALLOC_WARDEN_BUILD_SHARED)
+    target_compile_definitions(alloc_warden PRIVATE AW_SHARED_BUILD INTERFACE AW_SHARED)
+    set_target_properties(alloc_warden PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+endif()
 if(MSVC)
     target_compile_options(alloc_warden PRIVATE /W4)
 else()
-    target_compile_options(alloc_warden PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(alloc_warden PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+endif()
+if(ALLOC_WARDEN_ENABLE_SANITIZERS AND ALLOC_WARDEN_ENABLE_TSAN)
+    message(FATAL_ERROR "ASan/UBSan and TSan cannot be enabled simultaneously")
 endif()
 if(ALLOC_WARDEN_ENABLE_SANITIZERS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
@@ -34,6 +51,13 @@ if(ALLOC_WARDEN_ENABLE_SANITIZERS)
         target_link_options(alloc_warden PUBLIC -fsanitize=address,undefined)
     else()
         message(FATAL_ERROR "Sanitizer option requires GCC or Clang with GNU-style flags")
+    endif()
+elseif(ALLOC_WARDEN_ENABLE_TSAN)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+        target_compile_options(alloc_warden PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(alloc_warden PUBLIC -fsanitize=thread)
+    else()
+        message(FATAL_ERROR "ThreadSanitizer option requires GCC or Clang with GNU-style flags")
     endif()
 endif()
 
@@ -44,7 +68,8 @@ if(BUILD_TESTING)
     add_executable(alloc_warden_c_api_integration_tests tests/c_api_integration_tests.c)
     target_link_libraries(alloc_warden_c_api_integration_tests PRIVATE AllocWarden::Runtime)
     set_target_properties(alloc_warden_c_api_integration_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-    foreach(test_name IN ITEMS scheduler errors lifetime admission probe calibration estimate invalid)
+    foreach(test_name IN ITEMS scheduler errors lifetime admission probe calibration estimate invalid
+            submit_ex stop_callback)
         add_test(NAME c_api_integration_${test_name} COMMAND alloc_warden_c_api_integration_tests ${test_name})
         set_tests_properties(c_api_integration_${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -68,7 +93,8 @@ if(BUILD_TESTING)
     target_link_libraries(alloc_warden_tests PRIVATE AllocWarden::Runtime)
     foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim
             loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
-            cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget)
+            cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
+            lru_deterministic_order batch_eviction_atomic)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -78,7 +104,8 @@ if(BUILD_TESTING)
             scheduler_loading_cancel scheduler_parallel scheduler_same_resource scheduler_queue_limit
             scheduler_resource_errors scheduler_exception scheduler_shutdown scheduler_lifetime
             scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
-            scheduler_parallel_budget scheduler_concurrent_submit)
+            scheduler_parallel_budget scheduler_concurrent_submit
+            scheduler_completion_callback scheduler_concurrent_stop)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -152,7 +179,7 @@ if(BUILD_TESTING)
             add_custom_target(alloc_warden_android_jni_java_tests ALL
                 DEPENDS "${ALLOC_WARDEN_JNI_TEST_CLASS}")
             add_dependencies(alloc_warden_android_jni_java_tests alloc_warden_android_jni_host)
-            if(NOT ALLOC_WARDEN_ENABLE_SANITIZERS)
+            if(NOT ALLOC_WARDEN_ENABLE_SANITIZERS AND NOT ALLOC_WARDEN_ENABLE_TSAN)
                 add_test(NAME android_jni_smoke
                     COMMAND "${Java_JAVA_EXECUTABLE}"
                         "-Djava.library.path=$<TARGET_FILE_DIR:alloc_warden_android_jni_host>"
@@ -160,7 +187,7 @@ if(BUILD_TESTING)
                         io.github.tomasmaciej.allocwarden.NativeBridgeSmokeTest)
                 set_tests_properties(android_jni_smoke PROPERTIES TIMEOUT 20)
             else()
-                message(STATUS "Desktop JVM JNI smoke test is skipped with ASan/UBSan")
+                message(STATUS "Desktop JVM JNI smoke test is skipped with sanitizers")
             endif()
         else()
             message(STATUS "JNI/JDK not found; desktop JNI smoke test is disabled")

@@ -15,6 +15,8 @@
 _Static_assert(sizeof(aw_task_status) == 4, "task status ABI");
 _Static_assert(sizeof(aw_task_result) == 12, "task result ABI");
 _Static_assert(sizeof(aw_scheduler_options) == 8, "scheduler options ABI");
+_Static_assert(sizeof(aw_calibration_result) == 64, "calibration result ABI");
+_Static_assert(sizeof(aw_pressure_result) == 160, "pressure result ABI");
 
 typedef struct fixture {
     unsigned loads, destroys, calls;
@@ -223,12 +225,144 @@ static void invalid(void) {
     run.loading_count = 1;
     aw_calibration_result cr;
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);
+    /* MED-03: malformed baseline/resident must return AW_INVALID_ARGUMENT even with 0 counts. */
+    run.loading_count = 0;
+    run.baseline.resident.present = 99;
+    run.baseline.resident_source = 999;
+    run.resident.detail = 999;
+    CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);
+    aw_stop_callback* sc = NULL;
+    CHECK(aw_stop_callback_register(NULL, NULL, NULL, &sc) == AW_INVALID_ARGUMENT && !sc);
+    aw_stop_callback_destroy(NULL);
     aw_scheduler_destroy(s);
     aw_manager_destroy(m);
     aw_task_destroy(NULL);
     aw_scheduler_destroy(NULL);
     aw_memory_probe_destroy(NULL);
 }
+
+typedef struct ex_ctx {
+    unsigned executed;
+    unsigned completed;
+    unsigned destroyed;
+    aw_task_result last_result;
+    int fail;
+} ex_ctx;
+static aw_status ex_work(void* context, void* resource, const aw_stop_token* stop) {
+    ex_ctx* ctx = context;
+    uint32_t requested = 0;
+    CHECK(resource != NULL);
+    CHECK(aw_stop_requested(stop, &requested) == AW_OK);
+    ++ctx->executed;
+    return ctx->fail ? AW_INVALID_ARGUMENT : AW_OK;
+}
+static void ex_complete(void* context, const aw_task_result* result) {
+    ex_ctx* ctx = context;
+    CHECK(ctx->destroyed == 0);
+    CHECK(result != NULL);
+    ctx->last_result = *result;
+    ++ctx->completed;
+}
+static void ex_destroy(void* context) {
+    ex_ctx* ctx = context;
+    ++ctx->destroyed;
+}
+static void submit_ex(void) {
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_scheduler_options opts = {1, 2};
+    aw_scheduler* s = NULL;
+    CHECK(aw_scheduler_create(m, &opts, &s) == AW_OK);
+
+    /* Invalid submission must invoke neither on_complete nor context_destroy. */
+    ex_ctx invalid_ctx = {0};
+    aw_task* t = NULL;
+    CHECK(aw_scheduler_submit_ex(s, "", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &invalid_ctx, &t) == AW_INVALID_ARGUMENT);
+    CHECK(t == NULL && invalid_ctx.executed == 0 && invalid_ctx.completed == 0 &&
+          invalid_ctx.destroyed == 0);
+
+    /* Completed task: on_complete runs before context_destroy and before wait returns. */
+    ex_ctx ok_ctx = {0};
+    CHECK(aw_scheduler_submit_ex(s, "model", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &ok_ctx, &t) == AW_OK);
+    aw_task_result r = wait_result(t);
+    CHECK(r.status == AW_TASK_COMPLETED && ok_ctx.executed == 1 && ok_ctx.completed == 1 &&
+          ok_ctx.destroyed == 1 && ok_ctx.last_result.status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+
+    /* Failed task preserves callback_status in on_complete and destroys context. */
+    ex_ctx fail_ctx = {0};
+    fail_ctx.fail = 1;
+    CHECK(aw_scheduler_submit_ex(s, "model", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &fail_ctx, &t) == AW_OK);
+    r = wait_result(t);
+    CHECK(r.status == AW_TASK_FAILED && r.callback_status == AW_INVALID_ARGUMENT);
+    CHECK(fail_ctx.completed == 1 && fail_ctx.destroyed == 1 &&
+          fail_ctx.last_result.status == AW_TASK_FAILED &&
+          fail_ctx.last_result.callback_status == AW_INVALID_ARGUMENT);
+    aw_task_destroy(t);
+
+    /* Fire-and-forget on UnknownResource: destroy handle early, still invokes complete+destroy. */
+    ex_ctx missing_ctx = {0};
+    CHECK(aw_scheduler_submit_ex(s, "unknown", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &missing_ctx, &t) == AW_OK);
+    aw_task_destroy(t);
+
+    /* Single worker + FIFO: waiting on a fence task ensures missing_ctx finished before stop. */
+    ex_ctx fence_ctx = {0};
+    CHECK(aw_scheduler_submit_ex(s, "model", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &fence_ctx, &t) == AW_OK);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    CHECK(fence_ctx.completed == 1 && fence_ctx.destroyed == 1);
+    aw_task_destroy(t);
+
+    /* Stopped submission synchronously invokes on_complete and context_destroy. */
+    CHECK(aw_scheduler_request_stop(s) == AW_OK);
+    ex_ctx stopped_ctx = {0};
+    CHECK(aw_scheduler_submit_ex(s, "model", AW_PRIORITY_NORMAL, ex_work, ex_complete, ex_destroy,
+                                 &stopped_ctx, &t) == AW_OK);
+    CHECK(wait_result(t).status == AW_TASK_STOPPED);
+    CHECK(stopped_ctx.completed == 1 && stopped_ctx.destroyed == 1 &&
+          stopped_ctx.last_result.status == AW_TASK_STOPPED);
+    aw_task_destroy(t);
+
+    aw_scheduler_destroy(s);
+    CHECK(missing_ctx.executed == 0 && missing_ctx.completed == 1 && missing_ctx.destroyed == 1 &&
+          missing_ctx.last_result.status == AW_TASK_RESOURCE_UNAVAILABLE &&
+          missing_ctx.last_result.acquire_status == AW_UNKNOWN_RESOURCE);
+    aw_manager_destroy(m);
+}
+
+typedef struct stop_cb_ctx {
+    unsigned fired;
+} stop_cb_ctx;
+static void on_stop_fired(void* context) {
+    stop_cb_ctx* ctx = context;
+    ++ctx->fired;
+}
+static aw_status stop_cb_work(void* context, void* resource, const aw_stop_token* stop) {
+    stop_cb_ctx* ctx = context;
+    (void)resource;
+    aw_stop_callback* cb = NULL;
+    CHECK(aw_stop_callback_register(stop, on_stop_fired, ctx, &cb) == AW_OK && cb != NULL);
+    aw_stop_callback_destroy(cb);
+    return AW_OK;
+}
+static void stop_callback(void) {
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_scheduler* s = make_scheduler(m);
+    stop_cb_ctx ctx = {0};
+    aw_task* t = NULL;
+    CHECK(aw_scheduler_submit(s, "model", AW_PRIORITY_NORMAL, stop_cb_work, &ctx, &t) == AW_OK);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    CHECK(ctx.fired == 0);
+    aw_task_destroy(t);
+    aw_scheduler_destroy(s);
+    aw_manager_destroy(m);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const char* name = argv[1];
@@ -248,6 +382,10 @@ int main(int argc, char** argv) {
         estimate();
     else if (!strcmp(name, "invalid"))
         invalid();
+    else if (!strcmp(name, "submit_ex"))
+        submit_ex();
+    else if (!strcmp(name, "stop_callback"))
+        stop_callback();
     else
         CHECK(0);
     return 0;

@@ -19,16 +19,24 @@
       "inherits": "debug",
       "binaryDir": "${sourceDir}/build/sanitizers",
       "cacheVariables": { "ALLOC_WARDEN_ENABLE_SANITIZERS": "ON" }
+    },
+    {
+      "name": "tsan",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": { "ALLOC_WARDEN_ENABLE_TSAN": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
-    { "name": "sanitizers", "configurePreset": "sanitizers" }
+    { "name": "sanitizers", "configurePreset": "sanitizers" },
+    { "name": "tsan", "configurePreset": "tsan" }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
-    { "name": "sanitizers", "configurePreset": "sanitizers", "output": { "outputOnFailure": true } }
+    { "name": "sanitizers", "configurePreset": "sanitizers", "output": { "outputOnFailure": true } },
+    { "name": "tsan", "configurePreset": "tsan", "output": { "outputOnFailure": true } }
   ]
 }

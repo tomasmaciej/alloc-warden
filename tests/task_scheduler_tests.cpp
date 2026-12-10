@@ -432,6 +432,119 @@ void scheduler_stop_callback() {
     CHECK(result(a).status == TaskStatus::Cancelled && submitted);
 }
 
+void scheduler_completion_callback() {
+    auto manager = std::make_shared<ResourceManager>(100);
+    CHECK(
+        manager->register_resource({"a", {20, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 1});
+
+    // Completed task invokes on_complete before future becomes ready.
+    std::atomic<int> completed_calls{0};
+    std::atomic<TaskStatus> observed_status{TaskStatus::Failed};
+    auto ok = scheduler.submit("a", noop, TaskPriority::Normal, [&](const TaskResult& res) {
+        observed_status.store(res.status);
+        completed_calls.fetch_add(1);
+    });
+    CHECK(result(ok).status == TaskStatus::Completed);
+    CHECK(completed_calls.load() == 1 && observed_status.load() == TaskStatus::Completed);
+
+    // Unknown resource invokes on_complete with ResourceUnavailable + UnknownResource.
+    std::atomic<AcquireError> observed_error{AcquireError::None};
+    auto missing =
+        scheduler.submit("missing", noop, TaskPriority::Normal, [&](const TaskResult& res) {
+            observed_status.store(res.status);
+            observed_error.store(res.acquire_error);
+            completed_calls.fetch_add(1);
+        });
+    CHECK(result(missing).status == TaskStatus::ResourceUnavailable);
+    CHECK(completed_calls.load() == 2 && observed_status.load() == TaskStatus::ResourceUnavailable);
+    CHECK(observed_error.load() == AcquireError::UnknownResource);
+
+    // QueueFull invokes on_complete synchronously with QueueFull.
+    Gate gate;
+    std::latch running(1);
+    auto holder = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        running.count_down();
+        gate.wait(token);
+    });
+    running.wait();
+    std::atomic<int> cancelled_cb{0};
+    auto queued = scheduler.submit("a", noop, TaskPriority::Normal, [&](const TaskResult& res) {
+        if (res.status == TaskStatus::Cancelled) {
+            cancelled_cb.fetch_add(1);
+        }
+    });
+    std::atomic<int> queue_full_cb{0};
+    auto overflow = scheduler.submit("a", noop, TaskPriority::Normal, [&](const TaskResult& res) {
+        if (res.status == TaskStatus::QueueFull) {
+            queue_full_cb.fetch_add(1);
+        }
+    });
+    CHECK(result(overflow).status == TaskStatus::QueueFull && queue_full_cb.load() == 1);
+    CHECK(queued.cancel());
+    CHECK(result(queued).status == TaskStatus::Cancelled && cancelled_cb.load() == 1);
+
+    gate.release();
+    CHECK(result(holder).status == TaskStatus::Completed);
+
+    // Stopped invokes on_complete with Stopped.
+    scheduler.request_stop();
+    std::atomic<int> stopped_cb{0};
+    auto after_stop = scheduler.submit("a", noop, TaskPriority::Normal, [&](const TaskResult& res) {
+        if (res.status == TaskStatus::Stopped) {
+            stopped_cb.fetch_add(1);
+        }
+    });
+    CHECK(result(after_stop).status == TaskStatus::Stopped && stopped_cb.load() == 1);
+}
+
+void scheduler_concurrent_stop() {
+    auto manager = std::make_shared<ResourceManager>(100);
+    CHECK(
+        manager->register_resource({"a", {20, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 8});
+
+    Gate gate;
+    std::latch entered(1);
+    std::latch stop_cb_entered(1);
+    std::latch stop_cb_release(1);
+    std::atomic<bool> reentrant_returned{false};
+
+    auto running = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        std::stop_callback cb(token, [&] {
+            // Re-entrant request_stop() from stop callback must not deadlock.
+            scheduler.request_stop();
+            reentrant_returned.store(true);
+            stop_cb_entered.count_down();
+            stop_cb_release.wait();
+        });
+        entered.count_down();
+        gate.wait(token);
+    });
+    entered.wait();
+
+    auto pending = scheduler.submit("a", noop);
+    std::jthread stopper_a([&] { scheduler.request_stop(); });
+    stop_cb_entered.wait();
+
+    // Second caller to request_stop() must wait until stopper_a finishes dispatching stop
+    // and cancelling pending jobs.
+    std::atomic<bool> stopper_b_done{false};
+    std::jthread stopper_b([&] {
+        scheduler.request_stop();
+        stopper_b_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!stopper_b_done.load());
+
+    stop_cb_release.count_down();
+    stopper_a.join();
+    stopper_b.join();
+    CHECK(stopper_b_done.load() && reentrant_returned.load());
+    CHECK(result(pending).status == TaskStatus::Cancelled);
+    CHECK(result(running).status == TaskStatus::Cancelled);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -453,6 +566,8 @@ int main(int argc, char** argv) {
         {"scheduler_stop_callback", scheduler_stop_callback},
         {"scheduler_parallel_budget", scheduler_parallel_budget},
         {"scheduler_concurrent_submit", scheduler_concurrent_submit},
+        {"scheduler_completion_callback", scheduler_completion_callback},
+        {"scheduler_concurrent_stop", scheduler_concurrent_stop},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

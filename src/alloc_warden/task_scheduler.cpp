@@ -14,6 +14,7 @@ struct TaskScheduler::Job {
 
     std::string resource_id;
     ResourceTask task;
+    TaskCompletionCallback on_complete;
     TaskPriority priority;
     std::promise<TaskResult> promise;
     std::stop_source stop;
@@ -21,12 +22,25 @@ struct TaskScheduler::Job {
     bool cancellation_requested = false;
     bool stop_dispatched = false;
 
-    Job(std::string id, ResourceTask callback, TaskPriority task_priority)
-        : resource_id(std::move(id)), task(std::move(callback)), priority(task_priority) {}
+    Job(std::string id, ResourceTask callback, TaskCompletionCallback completion,
+        TaskPriority task_priority)
+        : resource_id(std::move(id)),
+          task(std::move(callback)),
+          on_complete(std::move(completion)),
+          priority(task_priority) {}
 
     // Called exactly once, outside the scheduler lock, after the lease has been released.
     void finish(TaskResult result) {
         task = {};
+        auto completion = std::move(on_complete);
+        on_complete = {};
+        if (completion) {
+            try {
+                completion(result);
+            } catch (...) {
+            }
+            completion = {};
+        }
         promise.set_value(std::move(result));
     }
 };
@@ -37,9 +51,12 @@ struct TaskScheduler::State {
     const SchedulerOptions options;
     std::mutex mutex;
     std::condition_variable changed;
+    std::condition_variable stop_cv;
     Queue pending;
     Queue running;
     bool closing = false;
+    bool stop_completed = false;
+    std::thread::id stop_thread_id{};
 
     State(std::shared_ptr<ResourceManager> resource_manager, SchedulerOptions config)
         : manager(std::move(resource_manager)), options(config) {}
@@ -123,12 +140,19 @@ TaskScheduler::~TaskScheduler() {
 
 TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, ResourceTask task,
                                                 TaskPriority priority) {
+    return submit(std::move(resource_id), std::move(task), priority, {});
+}
+
+TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, ResourceTask task,
+                                                TaskPriority priority,
+                                                TaskCompletionCallback on_complete) {
     if (resource_id.empty() || !task ||
         (priority != TaskPriority::Low && priority != TaskPriority::Normal &&
          priority != TaskPriority::High)) {
         throw std::invalid_argument("Invalid resource task");
     }
-    auto job = std::make_shared<Job>(std::move(resource_id), std::move(task), priority);
+    auto job = std::make_shared<Job>(std::move(resource_id), std::move(task),
+                                     std::move(on_complete), priority);
     TaskHandle handle(state_, job, job->promise.get_future().share());
     TaskStatus rejected = TaskStatus::Completed;
     {
@@ -147,7 +171,7 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
     if (rejected != TaskStatus::Completed) {
         job->finish({rejected, AcquireError::None, {}});
     } else {
-        state_->changed.notify_all();
+        state_->changed.notify_one();
     }
     return handle;
 }
@@ -155,11 +179,16 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
 void TaskScheduler::request_stop() {
     State::Queue pending;
     {
-        std::lock_guard lock(state_->mutex);
+        std::unique_lock lock(state_->mutex);
         if (state_->closing) {
+            if (state_->stop_thread_id == std::this_thread::get_id()) {
+                return;
+            }
+            state_->stop_cv.wait(lock, [&] { return state_->stop_completed; });
             return;
         }
         state_->closing = true;
+        state_->stop_thread_id = std::this_thread::get_id();
         pending.splice(pending.end(), state_->pending);
         for (const auto& job : pending) {
             job->phase = Job::Phase::Finished;
@@ -188,6 +217,11 @@ void TaskScheduler::request_stop() {
     for (const auto& job : pending) {
         job->finish({TaskStatus::Cancelled, AcquireError::None, {}});
     }
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->stop_completed = true;
+    }
+    state_->stop_cv.notify_all();
 }
 
 void TaskScheduler::worker(const std::shared_ptr<State>& state) {
@@ -195,12 +229,17 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
         std::shared_ptr<Job> job;
         {
             std::unique_lock lock(state->mutex);
-            state->changed.wait(
-                lock, [&] { return state->closing || state->next() != state->pending.end(); });
+            State::Queue::iterator it = state->pending.end();
+            state->changed.wait(lock, [&] {
+                if (state->closing) {
+                    return true;
+                }
+                it = state->next();
+                return it != state->pending.end();
+            });
             if (state->closing) {
                 return;
             }
-            auto it = state->next();
             job = *it;
             state->running.splice(state->running.end(), state->pending, it);
             job->phase = Job::Phase::Running;

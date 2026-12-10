@@ -6,7 +6,9 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <ratio>
 #include <stdexcept>
+#include <stop_token>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -38,6 +40,25 @@ struct aw_task {
 };
 struct aw_stop_token {
     std::stop_token impl;
+};
+struct aw_stop_callback {
+    struct Invoker {
+        aw_stop_callback_fn callback = nullptr;
+        void* context = nullptr;
+
+        void operator()() const noexcept {
+            if (callback) {
+                try {
+                    callback(context);
+                } catch (...) {
+                }
+            }
+        }
+    };
+
+    std::stop_callback<Invoker> impl;
+    aw_stop_callback(std::stop_token token, aw_stop_callback_fn callback, void* context)
+        : impl(std::move(token), Invoker{callback, context}) {}
 };
 struct aw_memory_probe {
     std::unique_ptr<aw::MemoryProbe> impl;
@@ -141,6 +162,23 @@ aw_status acquire_status(aw::AcquireError error) {
     return AW_INTERNAL_ERROR;
 }
 
+aw_task_result map_task_result(const aw::TaskResult& result) {
+    aw_task_result mapped{static_cast<aw_task_status>(result.status),
+                          acquire_status(result.acquire_error), AW_OK};
+    if (result.status == aw::TaskStatus::Failed) {
+        mapped.callback_status = AW_INTERNAL_ERROR;
+        if (result.exception) {
+            try {
+                std::rethrow_exception(result.exception);
+            } catch (const CallbackFailure& failure) {
+                mapped.callback_status = failure.status;
+            } catch (...) {
+            }
+        }
+    }
+    return mapped;
+}
+
 aw_status map_state(aw::ResourceState state, aw_resource_state& out) {
     switch (state) {
         case aw::ResourceState::Unloaded:
@@ -179,13 +217,41 @@ aw::MemoryEstimate from_c(aw_memory_estimate value) {
 aw_admission_snapshot to_c(aw::AdmissionSnapshot value) {
     return {to_c(value.remaining), value.revision};
 }
-aw_memory_observation to_c(const aw::MemoryObservation& value) {
-    using Ns = std::chrono::duration<long double, std::nano>;
-    const auto ns = Ns(value.sampled_at.time_since_epoch()).count();
-    // Strict bounds also work on platforms where long double equals double.
-    if (ns <= static_cast<long double>(INT64_MIN) || ns >= static_cast<long double>(INT64_MAX)) {
-        throw std::overflow_error("Memory sample timestamp out of range");
+
+int64_t steady_time_point_to_ns(std::chrono::steady_clock::time_point tp) {
+    using Duration = std::chrono::steady_clock::duration;
+    using Rep = Duration::rep;
+    using Period = Duration::period;
+    const auto raw = tp.time_since_epoch();
+
+    if constexpr (std::ratio_equal_v<Period, std::nano> && std::is_integral_v<Rep>) {
+        const Rep ticks = raw.count();
+        if constexpr (std::is_signed_v<Rep>) {
+            if constexpr (sizeof(Rep) > sizeof(int64_t)) {
+                if (ticks < std::numeric_limits<int64_t>::min() ||
+                    ticks > std::numeric_limits<int64_t>::max()) {
+                    throw std::overflow_error("Memory sample timestamp out of range");
+                }
+            }
+            return static_cast<int64_t>(ticks);
+        } else {
+            if (ticks > static_cast<Rep>(std::numeric_limits<int64_t>::max())) {
+                throw std::overflow_error("Memory sample timestamp out of range");
+            }
+            return static_cast<int64_t>(ticks);
+        }
+    } else {
+        using Target = std::chrono::duration<int64_t, std::nano>;
+        constexpr auto min_src = std::chrono::duration_cast<Duration>(Target::min() + Target{1});
+        constexpr auto max_src = std::chrono::duration_cast<Duration>(Target::max() - Target{1});
+        if (raw < min_src || raw > max_src) {
+            throw std::overflow_error("Memory sample timestamp out of range");
+        }
+        return std::chrono::duration_cast<Target>(raw).count();
     }
+}
+
+aw_memory_observation to_c(const aw::MemoryObservation& value) {
     return {to_c(value.process.resident),
             to_c(value.process.proportional),
             to_c(value.process.peak_resident),
@@ -194,7 +260,7 @@ aw_memory_observation to_c(const aw::MemoryObservation& value) {
             to_c(value.device.available),
             static_cast<aw_resident_source>(value.process.resident_source),
             static_cast<aw_memory_detail>(value.detail),
-            static_cast<int64_t>(ns)};
+            steady_time_point_to_ns(value.sampled_at)};
 }
 bool valid_observation(const aw_memory_observation& value) {
     return value.resident.present <= 1 && value.proportional.present <= 1 &&
@@ -295,10 +361,15 @@ aw_status aw_manager_unload(aw_manager* manager, const char* id) {
         return AW_INVALID_ARGUMENT;
     }
     return boundary([&]() -> aw_status {
-        if (!manager->impl->state(id)) {
-            return AW_UNKNOWN_RESOURCE;
+        switch (manager->impl->try_unload(id)) {
+            case aw::UnloadError::None:
+                return AW_OK;
+            case aw::UnloadError::UnknownResource:
+                return AW_UNKNOWN_RESOURCE;
+            case aw::UnloadError::Busy:
+                return AW_BUSY;
         }
-        return manager->impl->unload(id) ? AW_OK : AW_BUSY;
+        return AW_INTERNAL_ERROR;
     });
 }
 
@@ -426,6 +497,14 @@ aw_status aw_scheduler_request_stop(aw_scheduler* scheduler) {
 
 aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id, aw_task_priority priority,
                               aw_task_fn callback, void* context, aw_task** out_task) {
+    return aw_scheduler_submit_ex(scheduler, id, priority, callback, nullptr, nullptr, context,
+                                  out_task);
+}
+
+aw_status aw_scheduler_submit_ex(aw_scheduler* scheduler, const char* id, aw_task_priority priority,
+                                 aw_task_fn callback, aw_task_complete_fn on_complete,
+                                 aw_context_destroy_fn context_destroy, void* context,
+                                 aw_task** out_task) {
     if (!out_task)
         return AW_INVALID_ARGUMENT;
     *out_task = nullptr;
@@ -434,6 +513,26 @@ aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id, aw_task_p
         return AW_INVALID_ARGUMENT;
     return boundary([&]() -> aw_status {
         auto task = std::make_unique<aw_task>();
+        aw::TaskCompletionCallback completion;
+        if (on_complete || context_destroy) {
+            // Runs exactly once in Job::finish after task callback has returned and before
+            // the future is satisfied. Never invoked if submit() fails before enqueue.
+            completion = [on_complete, context_destroy, context](const aw::TaskResult& result) {
+                if (on_complete) {
+                    const aw_task_result mapped = map_task_result(result);
+                    try {
+                        on_complete(context, &mapped);
+                    } catch (...) {
+                    }
+                }
+                if (context_destroy) {
+                    try {
+                        context_destroy(context);
+                    } catch (...) {
+                    }
+                }
+            };
+        }
         // Allocate the public handle before submitting: after enqueue no allocation is needed.
         static_assert(std::is_nothrow_move_constructible_v<aw::TaskScheduler::TaskHandle>);
         task->impl.emplace(scheduler->impl.submit(
@@ -445,7 +544,7 @@ aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id, aw_task_p
                 if (code != AW_OK)
                     throw CallbackFailure{code};
             },
-            static_cast<aw::TaskPriority>(priority)));
+            static_cast<aw::TaskPriority>(priority), std::move(completion)));
         *out_task = task.release();
         return AW_OK;
     });
@@ -479,21 +578,7 @@ aw_status aw_task_wait(const aw_task* task, uint32_t timeout_ms, aw_task_result*
             future.wait_for(std::chrono::milliseconds(timeout_ms)) != std::future_status::ready) {
             return AW_TIMEOUT;
         }
-        const auto& result = future.get();
-        aw_task_result mapped{static_cast<aw_task_status>(result.status),
-                              acquire_status(result.acquire_error), AW_OK};
-        if (result.status == aw::TaskStatus::Failed) {
-            mapped.callback_status = AW_INTERNAL_ERROR;
-            if (result.exception) {
-                try {
-                    std::rethrow_exception(result.exception);
-                } catch (const CallbackFailure& failure) {
-                    mapped.callback_status = failure.status;
-                } catch (...) {
-                }
-            }
-        }
-        *out_result = mapped;
+        *out_result = map_task_result(future.get());
         return AW_OK;
     });
 }
@@ -506,6 +591,23 @@ aw_status aw_stop_requested(const aw_stop_token* stop, uint32_t* out_requested) 
         return AW_INVALID_ARGUMENT;
     *out_requested = stop->impl.stop_requested();
     return AW_OK;
+}
+
+aw_status aw_stop_callback_register(const aw_stop_token* stop, aw_stop_callback_fn callback,
+                                    void* context, aw_stop_callback** out_callback) {
+    if (!out_callback)
+        return AW_INVALID_ARGUMENT;
+    *out_callback = nullptr;
+    if (!stop || !callback)
+        return AW_INVALID_ARGUMENT;
+    return boundary([&]() -> aw_status {
+        *out_callback = new aw_stop_callback(stop->impl, callback, context);
+        return AW_OK;
+    });
+}
+
+void aw_stop_callback_destroy(aw_stop_callback* callback) {
+    delete callback;
 }
 
 aw_status aw_memory_probe_create(aw_memory_probe** out_probe) {
@@ -588,8 +690,8 @@ aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe
         aw_pressure_result mapped{};
         mapped.observation = to_c(result.observation);
         mapped.pressure = static_cast<aw_memory_pressure>(result.pressure);
-        mapped.observed_headroom = result.observed_headroom;
         mapped.applied = result.applied.has_value();
+        mapped.observed_headroom = result.observed_headroom;
         if (result.applied)
             mapped.admission = to_c(*result.applied);
         mapped.evicted = result.evicted;
@@ -603,10 +705,16 @@ aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
     if (!manager || !valid_id(id))
         return AW_INVALID_ARGUMENT;
     return boundary([&]() -> aw_status {
-        if (!manager->impl->state(id))
-            return AW_UNKNOWN_RESOURCE;
-        return manager->impl->raise_memory_estimate(id, from_c(minimum)) ? AW_OK
-                                                                         : AW_ESTIMATE_REJECTED;
+        switch (manager->impl->try_raise_memory_estimate(id, from_c(minimum))) {
+            case aw::EstimateUpdateError::None:
+                return AW_OK;
+            case aw::EstimateUpdateError::UnknownResource:
+                return AW_UNKNOWN_RESOURCE;
+            case aw::EstimateUpdateError::Busy:
+            case aw::EstimateUpdateError::Overflow:
+                return AW_ESTIMATE_REJECTED;
+        }
+        return AW_INTERNAL_ERROR;
     });
 }
 
@@ -619,6 +727,25 @@ aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate 
     if (!run || (run->loading_count && !run->loading) || (run->working_count && !run->working)) {
         return AW_INVALID_ARGUMENT;
     }
+    if (run->loading_count > std::numeric_limits<size_t>::max() ||
+        run->working_count > std::numeric_limits<size_t>::max()) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!valid_observation(run->baseline) || !valid_observation(run->resident)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    const auto loading_count = static_cast<size_t>(run->loading_count);
+    const auto working_count = static_cast<size_t>(run->working_count);
+    for (size_t i = 0; i < loading_count; ++i) {
+        if (!valid_observation(run->loading[i])) {
+            return AW_INVALID_ARGUMENT;
+        }
+    }
+    for (size_t i = 0; i < working_count; ++i) {
+        if (!valid_observation(run->working[i])) {
+            return AW_INVALID_ARGUMENT;
+        }
+    }
     return boundary([&]() -> aw_status {
         aw::MemoryCalibrationOptions config;
         if (options) {
@@ -629,19 +756,16 @@ aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate 
             config = {static_cast<aw::CalibrationMetric>(options->metric),
                       options->safety_margin_percent};
         }
-        if (!run->loading_count || !run->working_count) {
+        if (!loading_count || !working_count) {
             out_result->error = AW_CALIBRATION_MISSING_SAMPLES;
             return AW_OK;
         }
         // Core only uses monotonic timestamps for order/nonzero validation, not elapsed time.
         // Validate exact C timestamps first; normalize to a nonzero native tick without narrowing.
-        bool valid = true;
         int64_t previous = run->baseline.sampled_at_ns;
         auto convert = [&](const aw_memory_observation& sample) {
             const bool ordered = sample.sampled_at_ns && sample.sampled_at_ns >= previous;
             previous = sample.sampled_at_ns;
-            if (!valid_observation(sample))
-                valid = false;
             auto converted = from_c(sample);
             if (!ordered)
                 converted.sampled_at = {};
@@ -649,21 +773,20 @@ aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate 
         };
         auto baseline = convert(run->baseline);
         std::vector<aw::MemoryObservation> loading;
-        loading.reserve(run->loading_count);
-        for (size_t i = 0; i < run->loading_count; ++i)
+        loading.reserve(loading_count);
+        for (size_t i = 0; i < loading_count; ++i)
             loading.push_back(convert(run->loading[i]));
         auto resident = convert(run->resident);
         std::vector<aw::MemoryObservation> working;
-        working.reserve(run->working_count);
-        for (size_t i = 0; i < run->working_count; ++i)
+        working.reserve(working_count);
+        for (size_t i = 0; i < working_count; ++i)
             working.push_back(convert(run->working[i]));
-        if (!valid)
-            return AW_INVALID_ARGUMENT;
         auto result =
             aw::calibrate_memory({baseline, loading, resident, working}, from_c(floor), config);
         out_result->error = static_cast<aw_calibration_error>(result.error);
         out_result->has_observed = result.observed.has_value();
         out_result->has_recommended = result.recommended.has_value();
+        out_result->reserved = 0;
         if (result.observed)
             out_result->observed = to_c(*result.observed);
         if (result.recommended)

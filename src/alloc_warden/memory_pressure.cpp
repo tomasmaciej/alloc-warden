@@ -3,6 +3,29 @@
 #include <stdexcept>
 
 namespace alloc_warden {
+namespace {
+
+bool is_sample_fresh(std::chrono::steady_clock::time_point sampled_at,
+                     std::chrono::steady_clock::time_point now,
+                     std::chrono::milliseconds max_sample_age) noexcept {
+    if (sampled_at == std::chrono::steady_clock::time_point{} || sampled_at > now) {
+        return false;
+    }
+    using ClockDuration = std::chrono::steady_clock::duration;
+    const auto max_representable_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(ClockDuration::max());
+    if (max_sample_age >= max_representable_ms) {
+        return true;
+    }
+    const auto max_age = std::chrono::duration_cast<ClockDuration>(max_sample_age);
+    // Guard against signed underflow when now is near ClockDuration::min().
+    if (now.time_since_epoch() < ClockDuration::min() + max_age) {
+        return true;
+    }
+    return sampled_at >= now - max_age;
+}
+
+}  // namespace
 
 MemoryPressureController::MemoryPressureController(MemoryPressureOptions options)
     : options_(options) {
@@ -24,13 +47,8 @@ MemoryPressureResult MemoryPressureController::refresh(ResourceManager& manager,
     const auto now = std::chrono::steady_clock::now();
     const auto& observation = result.observation;
     const auto& device = observation.device;
-    // Convert before subtraction so even extreme external timestamps cannot overflow.
-    using Seconds = std::chrono::duration<long double>;
-    const auto age =
-        Seconds(now.time_since_epoch()) - Seconds(observation.sampled_at.time_since_epoch());
     if (device.available && (!device.total || *device.available <= *device.total) &&
-        observation.sampled_at != std::chrono::steady_clock::time_point{} &&
-        observation.sampled_at <= now && age <= options_.max_sample_age) {
+        is_sample_fresh(observation.sampled_at, now, options_.max_sample_age)) {
         if (*device.available <= options_.safety_reserve) {
             result.pressure = MemoryPressure::Critical;
         } else {

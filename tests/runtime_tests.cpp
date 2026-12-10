@@ -62,8 +62,10 @@ void overflow() {
     CHECK(governor.snapshot().reserved == 0);
     int live = 0, loads = 0;
     ResourceManager manager(max);
-    CHECK(manager.register_resource(fake("huge", {max, 1, 0}, live, loads)));
-    CHECK(manager.acquire("huge").error == AcquireError::BudgetExceeded);
+    CHECK(!manager.register_resource(fake("huge", {max, 1, 0}, live, loads)));
+    CHECK(!manager.register_resource(fake("huge_work", {max, 0, 1}, live, loads)));
+    CHECK(manager.register_resource(fake("exact", {max, 0, 0}, live, loads)));
+    CHECK(manager.try_raise_memory_estimate("exact", {max, 1, 0}) == EstimateUpdateError::Overflow);
     CHECK(loads == 0 && manager.memory().reserved == 0);
 }
 
@@ -419,28 +421,81 @@ void concurrent_budget() {
     CHECK(successes == 1 && manager.memory().reserved == 60);
 }
 
+void lru_deterministic_order() {
+    int live = 0, loads = 0;
+    for (int iter = 0; iter < 50; ++iter) {
+        ResourceManager manager(60, EvictionPolicy::LeastRecentlyUsed);
+        // Lexicographically larger ID released first must always be evicted first, with no sleep.
+        CHECK(manager.register_resource(fake("z_oldest", {30, 0, 0}, live, loads)));
+        CHECK(manager.register_resource(fake("a_newer", {30, 0, 0}, live, loads)));
+        CHECK(manager.register_resource(fake("m_incoming", {30, 0, 0}, live, loads)));
+        CHECK(manager.acquire("z_oldest"));
+        CHECK(manager.acquire("a_newer"));
+        auto incoming = manager.acquire("m_incoming");
+        CHECK(incoming);
+        CHECK(manager.state("z_oldest") == ResourceState::Unloaded);
+        CHECK(manager.state("a_newer") == ResourceState::Ready);
+    }
+    CHECK(live == 0);
+}
+
+void batch_eviction_atomic() {
+    std::latch entered(1), resume(1);
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    CHECK(manager.register_resource(
+        {"a", {40, 0, 0}, [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
+    CHECK(manager.register_resource(fake("b", {40, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("c", {15, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("big", {80, 0, 0}, live, loads)));
+    CHECK(manager.acquire("a"));
+    CHECK(manager.acquire("b"));
+    CHECK(manager.acquire("c"));
+
+    // Acquire "big" needs 80 (available = 5); must batch-mark both "a" and "b" as Unloading
+    // in one critical section while keeping "c" untouched as Ready.
+    ResourceManager::AcquireResult big_result{AcquireError::None, {}};
+    std::jthread worker([&] { big_result = manager.acquire("big"); });
+    entered.wait();
+    const auto state_a = manager.state("a");
+    const auto state_b = manager.state("b");
+    const auto state_c = manager.state("c");
+    resume.count_down();
+    worker.join();
+    CHECK(state_a == ResourceState::Unloading);
+    CHECK(state_b == ResourceState::Unloading);
+    CHECK(state_c == ResourceState::Ready);
+    CHECK(big_result);
+    CHECK(manager.state("a") == ResourceState::Unloaded);
+    CHECK(manager.state("b") == ResourceState::Unloaded);
+    CHECK(manager.state("c") == ResourceState::Ready);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::map<std::string, void (*)()> tests{{"reservation", reservation},
-                                                  {"overflow", overflow},
-                                                  {"move", move},
-                                                  {"lifetime", lifetime},
-                                                  {"concurrency", concurrency},
-                                                  {"lifecycle", lifecycle},
-                                                  {"busy", busy},
-                                                  {"budget", budget},
-                                                  {"failure", failure},
-                                                  {"trim", trim},
-                                                  {"loading_transition", loading_transition},
-                                                  {"unloading_transition", unloading_transition},
-                                                  {"lru_eviction", lru_eviction},
-                                                  {"eviction_protection", eviction_protection},
-                                                  {"concurrent_acquire", concurrent_acquire},
-                                                  {"cross_thread_lease", cross_thread_lease},
-                                                  {"concurrent_lifetime", concurrent_lifetime},
-                                                  {"multi_eviction", multi_eviction},
-                                                  {"concurrent_budget", concurrent_budget}};
+    const std::map<std::string, void (*)()> tests{
+        {"reservation", reservation},
+        {"overflow", overflow},
+        {"move", move},
+        {"lifetime", lifetime},
+        {"concurrency", concurrency},
+        {"lifecycle", lifecycle},
+        {"busy", busy},
+        {"budget", budget},
+        {"failure", failure},
+        {"trim", trim},
+        {"loading_transition", loading_transition},
+        {"unloading_transition", unloading_transition},
+        {"lru_eviction", lru_eviction},
+        {"eviction_protection", eviction_protection},
+        {"concurrent_acquire", concurrent_acquire},
+        {"cross_thread_lease", cross_thread_lease},
+        {"concurrent_lifetime", concurrent_lifetime},
+        {"multi_eviction", multi_eviction},
+        {"concurrent_budget", concurrent_budget},
+        {"lru_deterministic_order", lru_deterministic_order},
+        {"batch_eviction_atomic", batch_eviction_atomic}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;

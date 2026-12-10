@@ -4,6 +4,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(AW_SHARED_BUILD)
+#define AW_API __declspec(dllexport)
+#elif defined(AW_SHARED)
+#define AW_API __declspec(dllimport)
+#else
+#define AW_API
+#endif
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(AW_SHARED_BUILD)
+#define AW_API __attribute__((visibility("default")))
+#else
+#define AW_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,7 +26,7 @@ extern "C" {
  * Future incompatible layouts require new types/functions or an ABI major bump. */
 #define AW_ABI_VERSION 1u
 
-uint32_t aw_abi_version(void);
+AW_API uint32_t aw_abi_version(void);
 
 typedef struct aw_manager aw_manager;
 typedef struct aw_lease aw_lease;
@@ -82,28 +96,29 @@ typedef struct aw_resource_spec {
  * Callers must provide valid pointers, NUL-terminated IDs and writable outputs.
  * Output storage must not overlap inputs or contain an unreleased owned handle.
  * Non-null outputs are cleared on failure. No C++ exception crosses this API. */
-aw_status aw_manager_create(uint64_t budget, aw_eviction_policy policy, aw_manager** out_manager);
-void aw_manager_destroy(aw_manager* manager);
+AW_API aw_status aw_manager_create(uint64_t budget, aw_eviction_policy policy,
+                                   aw_manager** out_manager);
+AW_API void aw_manager_destroy(aw_manager* manager);
 
 /* The ID and descriptor are copied. The context is borrowed, not freed by
  * AllocWarden. Keep it and callback code valid until the manager AND every
  * outstanding lease and scheduler from it are destroyed. On registration failure no callback
  * is invoked. Registering an ID does not load it. */
-aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec);
-aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out_lease);
-aw_status aw_manager_unload(aw_manager* manager, const char* id);
-aw_status aw_manager_trim_idle(aw_manager* manager, uint64_t* out_count);
-aw_status aw_manager_get_state(const aw_manager* manager, const char* id,
-                               aw_resource_state* out_state);
-aw_status aw_manager_get_memory(const aw_manager* manager, aw_memory_snapshot* out_memory);
-aw_status aw_manager_set_budget(aw_manager* manager, uint64_t budget);
-aw_status aw_manager_get_estimate(const aw_manager* manager, const char* id,
-                                  aw_memory_estimate* out_estimate);
+AW_API aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec);
+AW_API aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out_lease);
+AW_API aw_status aw_manager_unload(aw_manager* manager, const char* id);
+AW_API aw_status aw_manager_trim_idle(aw_manager* manager, uint64_t* out_count);
+AW_API aw_status aw_manager_get_state(const aw_manager* manager, const char* id,
+                                      aw_resource_state* out_state);
+AW_API aw_status aw_manager_get_memory(const aw_manager* manager, aw_memory_snapshot* out_memory);
+AW_API aw_status aw_manager_set_budget(aw_manager* manager, uint64_t budget);
+AW_API aw_status aw_manager_get_estimate(const aw_manager* manager, const char* id,
+                                         aw_memory_estimate* out_estimate);
 
 /* The native handle is borrowed, valid only until the lease is destroyed.
  * Do not free it or use it after releasing the lease. */
-aw_status aw_lease_get(const aw_lease* lease, void** out_resource);
-void aw_lease_destroy(aw_lease* lease);
+AW_API aw_status aw_lease_get(const aw_lease* lease, void** out_resource);
+AW_API void aw_lease_destroy(aw_lease* lease);
 
 /* Scheduler retains the manager, even after its original handle is destroyed.
  * Destruction stops admission, cancels pending work and joins active callbacks.
@@ -112,6 +127,7 @@ void aw_lease_destroy(aw_lease* lease);
 typedef struct aw_scheduler aw_scheduler;
 typedef struct aw_task aw_task;
 typedef struct aw_stop_token aw_stop_token;
+typedef struct aw_stop_callback aw_stop_callback;
 typedef int32_t aw_task_priority;
 enum { AW_PRIORITY_LOW = 0, AW_PRIORITY_NORMAL = 1, AW_PRIORITY_HIGH = 2 };
 typedef int32_t aw_task_status;
@@ -136,23 +152,45 @@ typedef struct aw_task_result {
 /* Callback is synchronous and may run before submit returns. A nonzero return
  * produces AW_TASK_FAILED (unless cancelled). Resource and stop token are
  * borrowed only during this callback. Callbacks must not throw or unwind across C frames.
- * Context is borrowed until terminal result
- * or scheduler destruction, even if the task handle is destroyed earlier. */
+ * Context is borrowed until terminal result or scheduler destruction (or context_destroy),
+ * even if the task handle is destroyed earlier. */
 typedef aw_status (*aw_task_fn)(void* context, void* resource, const aw_stop_token* stop);
-aw_status aw_scheduler_create(aw_manager* manager, const aw_scheduler_options* options,
-                              aw_scheduler** out_scheduler);
-void aw_scheduler_destroy(aw_scheduler* scheduler);
-aw_status aw_scheduler_request_stop(aw_scheduler* scheduler);
+typedef void (*aw_task_complete_fn)(void* context, const aw_task_result* result);
+typedef void (*aw_context_destroy_fn)(void* context);
+typedef void (*aw_stop_callback_fn)(void* context);
+
+AW_API aw_status aw_scheduler_create(aw_manager* manager, const aw_scheduler_options* options,
+                                     aw_scheduler** out_scheduler);
+AW_API void aw_scheduler_destroy(aw_scheduler* scheduler);
+AW_API aw_status aw_scheduler_request_stop(aw_scheduler* scheduler);
 /* QueueFull/Stopped are terminal task results, not submission API errors. */
-aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id, aw_task_priority priority,
-                              aw_task_fn callback, void* context, aw_task** out_task);
+AW_API aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id,
+                                     aw_task_priority priority, aw_task_fn callback, void* context,
+                                     aw_task** out_task);
+/* Extended submission with optional terminal completion notification and context destructor.
+ * On submission failure (non-AW_OK return), neither callback, on_complete nor context_destroy
+ * is invoked. Once AW_OK is returned, on_complete (if non-NULL) is invoked exactly once when
+ * the task reaches a terminal state (including QueueFull, Stopped, Cancelled, ResourceUnavailable,
+ * Failed or Completed), followed by context_destroy (if non-NULL) exactly once. Neither callback
+ * may throw, unwind across C frames, wait on this task or destroy the scheduler. */
+AW_API aw_status aw_scheduler_submit_ex(aw_scheduler* scheduler, const char* id,
+                                        aw_task_priority priority, aw_task_fn callback,
+                                        aw_task_complete_fn on_complete,
+                                        aw_context_destroy_fn context_destroy, void* context,
+                                        aw_task** out_task);
 /* Task handles can outlive the scheduler. Destroying a task handle does not cancel it.
  * Wait/cancel on a live task may run concurrently; destruction must not race. */
-void aw_task_destroy(aw_task* task);
-aw_status aw_task_cancel(const aw_task* task, uint32_t* out_accepted);
+AW_API void aw_task_destroy(aw_task* task);
+AW_API aw_status aw_task_cancel(const aw_task* task, uint32_t* out_accepted);
 /* Timeout 0 polls; UINT32_MAX waits indefinitely. Timeout clears output. */
-aw_status aw_task_wait(const aw_task* task, uint32_t timeout_ms, aw_task_result* out_result);
-aw_status aw_stop_requested(const aw_stop_token* stop, uint32_t* out_requested);
+AW_API aw_status aw_task_wait(const aw_task* task, uint32_t timeout_ms, aw_task_result* out_result);
+AW_API aw_status aw_stop_requested(const aw_stop_token* stop, uint32_t* out_requested);
+/* Registers a cooperative stop callback on a borrowed stop token. If stop was already requested,
+ * callback may run synchronously before this function returns. Destroy the handle before context
+ * becomes invalid; destruction waits for any in-progress callback invocation to return. */
+AW_API aw_status aw_stop_callback_register(const aw_stop_token* stop, aw_stop_callback_fn callback,
+                                           void* context, aw_stop_callback** out_callback);
+AW_API void aw_stop_callback_destroy(aw_stop_callback* callback);
 
 /* Best-effort system measurements. A missing value is not a zero measurement.
  * All sizes are bytes; present flags must be 0 or 1. Probe destruction must not race
@@ -178,10 +216,10 @@ typedef struct aw_memory_observation {
     /* Monotonic nanoseconds, unspecified epoch; zero is invalid for calibration. */
     int64_t sampled_at_ns;
 } aw_memory_observation;
-aw_status aw_memory_probe_create(aw_memory_probe** out_probe);
-void aw_memory_probe_destroy(aw_memory_probe* probe);
-aw_status aw_memory_probe_sample(const aw_memory_probe* probe, aw_memory_detail detail,
-                                 aw_memory_observation* out_observation);
+AW_API aw_status aw_memory_probe_create(aw_memory_probe** out_probe);
+AW_API void aw_memory_probe_destroy(aw_memory_probe* probe);
+AW_API aw_status aw_memory_probe_sample(const aw_memory_probe* probe, aw_memory_detail detail,
+                                        aw_memory_observation* out_observation);
 
 typedef struct aw_admission_snapshot {
     aw_optional_bytes remaining;
@@ -203,25 +241,26 @@ typedef struct aw_pressure_options {
 typedef struct aw_pressure_result {
     aw_memory_observation observation;
     aw_memory_pressure pressure;
-    uint64_t observed_headroom;
     uint32_t applied;
+    uint64_t observed_headroom;
     aw_admission_snapshot admission;
     uint64_t evicted;
 } aw_pressure_result;
-aw_status aw_manager_get_admission(const aw_manager* manager, aw_admission_snapshot* out_snapshot);
+AW_API aw_status aw_manager_get_admission(const aw_manager* manager,
+                                          aw_admission_snapshot* out_snapshot);
 /* Revision mismatch returns AW_BUSY. A missing headroom explicitly disables the gate. */
-aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expected_revision,
-                                      aw_optional_bytes headroom,
-                                      aw_admission_snapshot* out_snapshot);
+AW_API aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expected_revision,
+                                             aw_optional_bytes headroom,
+                                             aw_admission_snapshot* out_snapshot);
 /* Explicit polling; NULL options selects core defaults. An unapplied result is not an API error.
  * The applied admission snapshot precedes any critical-pressure trim; query again for current
  * state. */
-aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe* probe,
-                                      const aw_pressure_options* options,
-                                      aw_pressure_result* out_result);
+AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe* probe,
+                                             const aw_pressure_options* options,
+                                             aw_pressure_result* out_result);
 /* Rejects active resources and overflowing merged costs without changing existing estimates. */
-aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
-                                    aw_memory_estimate minimum);
+AW_API aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
+                                           aw_memory_estimate minimum);
 
 typedef int32_t aw_calibration_metric;
 enum { AW_CALIBRATION_PSS = 0, AW_CALIBRATION_RSS = 1 };
@@ -242,23 +281,24 @@ typedef struct aw_calibration_options {
 typedef struct aw_calibration_run {
     aw_memory_observation baseline;
     const aw_memory_observation* loading;
-    size_t loading_count;
+    uint64_t loading_count;
     aw_memory_observation resident;
     const aw_memory_observation* working;
-    size_t working_count;
+    uint64_t working_count;
 } aw_calibration_run;
 typedef struct aw_calibration_result {
     aw_calibration_error error;
     uint32_t has_observed;
     uint32_t has_recommended;
+    uint32_t reserved;
     aw_memory_estimate observed;
     aw_memory_estimate recommended;
 } aw_calibration_result;
 /* Arrays are borrowed only during this call. NULL options selects core defaults.
  * A valid call returns AW_OK even for a rejected calibration; inspect error. */
-aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate floor,
-                              const aw_calibration_options* options,
-                              aw_calibration_result* out_result);
+AW_API aw_status aw_calibrate_memory(const aw_calibration_run* run, aw_memory_estimate floor,
+                                     const aw_calibration_options* options,
+                                     aw_calibration_result* out_result);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -12,6 +13,8 @@
 namespace alloc_warden {
 
 enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed, MemoryPressure };
+enum class UnloadError { None, UnknownResource, Busy };
+enum class EstimateUpdateError { None, UnknownResource, Busy, Overflow };
 
 // Separate from the logical budget. No limit is installed by default.
 struct AdmissionSnapshot {
@@ -64,14 +67,18 @@ class ResourceManager final {
     ResourceManager(const ResourceManager&) = delete;
     ResourceManager& operator=(const ResourceManager&) = delete;
 
+    // Rejects empty IDs, null factories, duplicate IDs and overflowing cold/working estimates.
     [[nodiscard]] bool register_resource(ResourceSpec spec);
     // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
     [[nodiscard]] AcquireResult acquire(const std::string& id);
+    [[nodiscard]] UnloadError try_unload(const std::string& id);
     [[nodiscard]] bool unload(const std::string& id);
     [[nodiscard]] std::optional<MemoryEstimate> memory_estimate(const std::string& id) const;
     // Explicit, monotonic update. Only unloaded resources can change their estimate.
     // Rejects unknown/busy resources and unrepresentable merged cold costs. Never changes
     // active reservations or replenishes physical admission credit.
+    [[nodiscard]] EstimateUpdateError try_raise_memory_estimate(const std::string& id,
+                                                                MemoryEstimate minimum);
     [[nodiscard]] bool raise_memory_estimate(const std::string& id, MemoryEstimate minimum);
     // Evicts idle entries; skips leased and transitioning resources.
     std::size_t trim_idle();
@@ -100,6 +107,7 @@ class ResourceManager final {
     std::optional<Bytes> admission_remaining_;
     // Shared with leases; protected by mutex_, even when released on another thread.
     std::shared_ptr<std::uint64_t> admission_revision_ = std::make_shared<std::uint64_t>(0);
+    std::shared_ptr<std::uint64_t> lru_clock_ = std::make_shared<std::uint64_t>(0);
 };
 
 }  // namespace alloc_warden

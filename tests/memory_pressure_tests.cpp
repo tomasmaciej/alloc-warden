@@ -270,13 +270,15 @@ void pressure_scheduler() {
 }
 
 void pressure_limits() {
-    ResourceManager manager(std::numeric_limits<Bytes>::max());
-    add(manager, "a", {std::numeric_limits<Bytes>::max(), 1, 0});
+    const Bytes max_bytes = std::numeric_limits<Bytes>::max();
+    ResourceManager manager(max_bytes - 1);
+    CHECK(!manager.register_resource(
+        {"overflow", {max_bytes, 1, 0}, [] { return std::make_unique<TestResource>(); }}));
+    add(manager, "a", {max_bytes, 0, 0});
     MockProbe probe;
-    probe.available = std::numeric_limits<Bytes>::max();
+    probe.available = max_bytes;
     probe.total = probe.available;
-    auto control = MemoryPressureController(
-        {.safety_reserve = 0, .low_headroom = std::numeric_limits<Bytes>::max()});
+    auto control = MemoryPressureController({.safety_reserve = 0, .low_headroom = max_bytes});
     CHECK(control.refresh(manager, probe).applied->remaining == probe.available);
     CHECK(manager.acquire("a").error == AcquireError::BudgetExceeded);
     CHECK(manager.admission().remaining == probe.available);
