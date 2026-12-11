@@ -1,0 +1,170 @@
+# C++20, C11 ABI & Benchmarks Guide
+
+[Back to README](../README.md)
+
+## Building with CMake
+
+Requires CMake >= 3.24 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
+
+```bash
+# Presets defined in CMakePresets.json: debug, release, sanitizers, tsan
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+
+# Build shared C ABI library (liballoc_warden_c.so / .dylib / alloc_warden_c.dll) and install
+cmake -S . -B build/shared -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DALLOC_WARDEN_BUILD_SHARED=ON -DALLOC_WARDEN_INSTALL=ON
+cmake --build build/shared
+cmake --install build/shared --prefix /usr/local
+```
+
+### CMake Options
+
+| Option | Default | Description |
+| :--- | :---: | :--- |
+| `ALLOC_WARDEN_BUILD_SHARED` | `OFF` | Build `AllocWarden::CShared` (`liballoc_warden_c`, `SOVERSION 1`) exporting strictly `aw_*`. |
+| `ALLOC_WARDEN_BUILD_TESTS` | Top-level `ON` | Build C, C++, stress, and (optional) host JNI test targets. |
+| `ALLOC_WARDEN_BUILD_JNI_TESTS` | `ON` | Build desktop JVM JNI smoke tests when a JDK is found. |
+| `ALLOC_WARDEN_BUILD_BENCHMARKS` | `OFF` | Build zero-dependency microbenchmarks (`alloc_warden_benchmarks`). |
+| `ALLOC_WARDEN_INSTALL` | Top-level `ON` | Generate `install()`, `AllocWardenConfig.cmake`, `module.modulemap`, and relocatable `.pc` files. |
+| `ALLOC_WARDEN_ENABLE_SANITIZERS` | `OFF` | Enable ASan + UBSan (mutually exclusive with TSan). |
+| `ALLOC_WARDEN_ENABLE_TSAN` | `OFF` | Enable ThreadSanitizer. |
+
+### Consuming an Installed Package
+
+**CMake `find_package`:**
+
+```cmake
+find_package(AllocWarden 0.1 CONFIG REQUIRED)
+
+# Static C++20 runtime
+target_link_libraries(my_cpp_app PRIVATE AllocWarden::Runtime)
+
+# Shared C11 ABI library (sets AW_SHARED automatically)
+target_link_libraries(my_c_app PRIVATE AllocWarden::CShared)
+```
+
+**`pkg-config` (relocatable via `${pcfiledir}`):**
+
+```bash
+gcc -std=c11 main.c $(pkg-config --cflags --libs alloc_warden_c) -o app
+```
+
+---
+
+## C++20 Example
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <stop_token>
+
+#include "alloc_warden/resource_manager.hpp"
+#include "alloc_warden/task_scheduler.hpp"
+
+struct ModelResource final : alloc_warden::Resource {
+    std::string name;
+    explicit ModelResource(std::string n) : name(std::move(n)) {}
+};
+
+int main() {
+    auto manager = std::make_shared<alloc_warden::ResourceManager>(
+        512ULL * 1024 * 1024, alloc_warden::EvictionPolicy::LeastRecentlyUsed);
+
+    manager->register_resource({
+        .id = "llm-4b",
+        .memory = {.resident = 256ULL * 1024 * 1024,
+                   .initialization_extra = 64ULL * 1024 * 1024,
+                   .working_extra = 32ULL * 1024 * 1024},
+        .factory = [] { return std::make_unique<ModelResource>("gemma-4b"); },
+    });
+
+    alloc_warden::TaskScheduler scheduler(
+        manager, {.max_concurrent_tasks = 2, .max_pending_tasks = 32});
+
+    auto task = scheduler.submit(
+        "llm-4b",
+        [](alloc_warden::Resource& res, std::stop_token stop) {
+            auto& model = static_cast<ModelResource&>(res);
+            if (!stop.stop_requested()) {
+                std::cout << "Running inference on " << model.name << '\n';
+            }
+        },
+        alloc_warden::TaskPriority::High);
+
+    const auto result = task.result().get();
+    return result.status == alloc_warden::TaskStatus::Completed ? 0 : 1;
+}
+```
+
+---
+
+## C11 ABI Example
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "alloc_warden/alloc_warden.h"
+
+static void* load_model(void* ctx) {
+    (void)ctx;
+    int* handle = (int*)malloc(sizeof(int));
+    if (handle) *handle = 42;
+    return handle;
+}
+
+static void destroy_model(void* ctx, void* resource) {
+    (void)ctx;
+    free(resource);
+}
+
+int main(void) {
+    aw_manager* manager = NULL;
+    if (aw_manager_create(512ULL * 1024 * 1024, AW_EVICTION_LRU, &manager) != AW_OK) {
+        return 1;
+    }
+    aw_resource_spec spec = {
+        "llm-4b",
+        {256ULL * 1024 * 1024, 64ULL * 1024 * 1024, 32ULL * 1024 * 1024},
+        load_model,
+        destroy_model,
+        NULL,
+    };
+    aw_manager_register(manager, &spec);
+
+    aw_lease* lease = NULL;
+    if (aw_manager_acquire(manager, "llm-4b", &lease) == AW_OK) {
+        void* raw = NULL;
+        aw_lease_get(lease, &raw);
+        printf("Model handle value: %d\n", *(int*)raw);
+        aw_lease_destroy(lease);
+    }
+    aw_manager_destroy(manager);
+    return 0;
+}
+```
+
+---
+
+## Stress Tests, Microbenchmarks & Formatting
+
+```bash
+# Run multithreaded stress tests under ThreadSanitizer
+cmake --preset tsan
+cmake --build --preset tsan
+ctest --preset tsan -L stress --output-on-failure
+
+# Build and run microbenchmarks
+cmake -S . -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DALLOC_WARDEN_BUILD_BENCHMARKS=ON
+cmake --build build/benchmarks
+./build/benchmarks/alloc_warden_benchmarks          # table (min / p50 / p95 / mean / ops/s)
+./build/benchmarks/alloc_warden_benchmarks --csv    # CSV output
+./build/benchmarks/alloc_warden_benchmarks --quick  # fast smoke mode
+
+# Code formatting (clang-format >= 16)
+cmake --build --preset debug --target format
+cmake --build --preset debug --target format-check
+```

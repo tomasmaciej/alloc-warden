@@ -1,0 +1,45 @@
+# AllocWarden
+
+[![C++ Core & Shared C ABI](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cpp.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cpp.yml)
+[![Android JNI, Kotlin & NDK](https://github.com/tomasmaciej/alloc-warden/actions/workflows/android.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/android.yml)
+[![Cross-Platform (macOS & Windows)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cross-platform.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cross-platform.yml)
+
+**Zero-dependency C++20 logical memory governor, resource lifecycle manager, and priority task scheduler with a frozen C11 ABI v1 and first-class Kotlin/Android and Swift/Apple bindings.**
+
+AllocWarden coordinates heavyweight native resources (on-device ML/LLM weights, KV caches, GPU pipelines) under strict memory budgets, deterministic LRU eviction, cooperative cancellation, and OS memory pressure.
+
+## Core Modules
+
+| Component | Summary |
+| :--- | :--- |
+| **`MemoryGovernor` & `ResourceManager`** | Thread-safe byte-budget accounting, exclusive `Lease` lifecycle, LRU eviction outside locks, atomic batch `trim_idle()`, and monotonic cost calibration. |
+| **`TaskScheduler`** | Bounded worker pool (`High > Normal > Low`), $O(1)$ busy-resource dispatch, exclusive per-resource leases, and cooperative `std::stop_token` / callback cancellation. |
+| **`MemoryProbe` & `MemoryPressureController`** | Native OS memory probes on Linux/Android (`/proc`) and Apple (Mach `task_info` + `os_proc_available_memory`), headroom admission throttling, and pure PSS/RSS calibration. |
+| **C11 Shared ABI (`AW_ABI_VERSION = 1`)** | Fixed-width types, opaque handles, `SOVERSION 1`, and strict symbol isolation (32 `aw_*` symbols on ELF, Mach-O, and Windows DLL). |
+| **Android / Kotlin & Apple / Swift** | Full feature-parity bindings with Coroutines / Swift Concurrency (`async/await`), system trim controllers, R8/ProGuard rules, and SwiftPM support. |
+
+## Quick Build & Test
+
+Requires CMake >= 3.24 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
+
+```bash
+# C++20 core & tests
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+```
+
+```swift
+// Swift Package Manager (iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, visionOS 1+, Linux)
+.package(url: "https://github.com/tomasmaciej/alloc-warden.git", from: "0.1.0")
+```
+
+## Documentation
+
+| Guide | Contents |
+| :--- | :--- |
+| **[Architecture, Guarantees & Limitations](docs/architecture-and-guarantees.md)** | Component model, threading & lifetime contracts, callback rules, C ABI v1 guarantees, and known `v0.1.0` limitations. |
+| **[C++20, C11 ABI & Benchmarks](docs/cpp-and-c-abi.md)** | C++20 and C11 usage examples, CMake options, `find_package`, `pkg-config`, stress tests, and microbenchmarks. |
+| **[Android & Kotlin Guide](docs/android.md)** | NDK integration (16 KB alignment), Gradle modules, Coroutines API, `ComponentCallbacks2`, R8/ProGuard rules, and Android 14+ (API 34+) notes. |
+| **[Apple & Swift Guide](docs/apple-swift.md)** | SwiftPM setup, `AppleMemoryProbe`, Swift Concurrency (`async/await`), `AppleMemoryObserver`, and `swift test` / TSan verification. |
+| **[Changelog](CHANGELOG.md)** | Release history and `v0.1.0` highlights. |

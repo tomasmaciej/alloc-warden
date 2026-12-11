@@ -1,0 +1,120 @@
+# Apple & Swift Guide
+
+[Back to README](../README.md)
+
+## Swift Package Manager Integration
+
+`Package.swift` at the repository root exposes two library products:
+
+* **`AllocWarden`** — idiomatic, `Sendable`-safe Swift API with full parity to the Kotlin/Android layer.
+* **`CAllocWarden`** — low-level C11 ABI module (`src/module.modulemap` exposing `alloc_warden/alloc_warden.h`).
+
+**Supported platforms:** iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, visionOS 1+, and Linux (Swift 5.9+ / Swift 6).
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/tomasmaciej/alloc-warden.git", from: "0.1.0"),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "AllocWarden", package: "alloc-warden"),
+        ]
+    ),
+]
+```
+
+---
+
+## `AppleMemoryProbe`
+
+On Apple platforms, `AllocWarden.createMemoryProbe()` uses `AppleMemoryProbe` (`ResidentMemorySource.machTaskInfo`):
+
+* **Process memory:** `task_info(TASK_VM_INFO)` reports `resident_size`, `resident_size_peak`, and `phys_footprint` (mapped to `proportionalBytes` — Apple's authoritative dirty + compressed Jetsam metric).
+* **Device memory:** `sysctlbyname("hw.memsize")` for `totalBytes`; `os_proc_available_memory()` on iOS/tvOS/watchOS/visionOS devices with automatic fallback to `host_statistics64(HOST_VM_INFO64)` on macOS and iOS Simulator.
+
+---
+
+## Swift Concurrency Usage (`async/await`)
+
+```swift
+import AllocWarden
+
+let manager = try AllocWarden.createManager(budgetBytes: 512 * 1024 * 1024)
+defer { manager.close() }
+
+try manager.register(
+    id: "llm-4b",
+    estimate: try MemoryEstimate(
+        residentBytes: 256 * 1024 * 1024,
+        initializationExtraBytes: 64 * 1024 * 1024,
+        workingExtraBytes: 32 * 1024 * 1024
+    ),
+    load: { try MyLlmEngine.load() },
+    destroy: { engine in engine.close() }
+)
+
+let scheduler = try manager.createScheduler(
+    options: try SchedulerOptions(maxConcurrentTasks: 2, maxPendingTasks: 32)
+)
+defer { scheduler.close() }
+
+let outcome: TaskOutcome<String> = try await scheduler.execute(
+    resourceID: "llm-4b",
+    as: MyLlmEngine.self,
+    priority: .high
+) { engine, stopToken in
+    let reg = try stopToken.registerCallback { engine.abortInference() }
+    defer { reg.close() }
+    return try engine.generate()
+}
+
+let generatedText = try outcome.get()
+```
+
+### Cancellation & Threading Notes
+
+* `TaskScheduler.execute(...)` and `ScheduledTask.value()` suspend via `withCheckedContinuation` driven by native `on_complete` without blocking Swift's cooperative thread pool.
+* Cancelling the enclosing Swift `Task` forwards cooperative cancellation to the native worker, waits for the resource lease to be released, and throws `CancellationError` from `execute(...)`.
+* Avoid calling `ScheduledTask.awaitBlocking(timeoutMs:)` from the Swift Concurrency cooperative pool; prefer `await task.value()`.
+* All byte quantities use native `UInt64`, matching `uint64_t` in the C ABI without signed-integer clamping.
+
+---
+
+## Memory Pressure & App Lifecycle (`AppleMemoryObserver`)
+
+```swift
+import AllocWarden
+
+let probe = try AllocWarden.createMemoryProbe()
+let controller = AppleMemoryTrimController(
+    manager: manager,
+    probe: probe,
+    policy: AppleMemoryPolicy(
+        trimIdleOnBackground: true,
+        backgroundBudgetBytes: 128 * 1024 * 1024
+    )
+)
+let observer = AppleMemoryObserver(
+    controller: controller,
+    onReport: { report in /* log report.totalEvictedCount */ },
+    onError: { error in /* log error */ }
+)
+
+// On shutdown (before closing manager and probe):
+observer.closeAndDrain()
+```
+
+* On all Apple platforms, `AppleMemoryObserver` listens to `DispatchSource.makeMemoryPressureSource` for `.warning` and `.critical` events on an internal serial queue.
+* On UIKit platforms (`iOS`, `tvOS`, `visionOS`), it also observes `UIApplication.didEnterBackgroundNotification` and `UIApplication.willEnterForegroundNotification` (memory warnings are not double-subscribed).
+* On `macOS` and `watchOS`, forward background/foreground transitions manually via `observer.post(.background)` and `observer.postForeground()`.
+
+---
+
+## Testing & ThreadSanitizer
+
+```bash
+swift test --parallel
+swift test --sanitize=thread
+```
