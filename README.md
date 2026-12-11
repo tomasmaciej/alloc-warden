@@ -1,5 +1,13 @@
 # AllocWarden
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="Nazwa projektu" src="docs/assets/logo-dark.svg" width="700">
+  </picture>
+</p>
+
 [![C++ Core & Shared C ABI](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cpp.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cpp.yml)
 [![Android JNI, Kotlin & NDK](https://github.com/tomasmaciej/alloc-warden/actions/workflows/android.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/android.yml)
 [![Cross-Platform (macOS & Windows)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cross-platform.yml/badge.svg)](https://github.com/tomasmaciej/alloc-warden/actions/workflows/cross-platform.yml)
