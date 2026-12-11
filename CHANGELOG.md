@@ -12,16 +12,16 @@ Initial public release of AllocWarden, freezing **C ABI v1** (`AW_ABI_VERSION = 
 ### Added
 
 - **C++20 Core Runtime (`AllocWarden::Runtime`):**
-  - `MemoryGovernor` with thread-safe logical byte-budget accounting, RAII `Reservation` handles, and atomic reservation shrinking.
-  - `ResourceManager` with exclusive `Lease` semantics, deterministic LRU eviction outside locks, atomic batch `trim_idle()`, bounded eviction retry rounds, optimistic admission revisions, and monotonic cost estimate updates (`raise_estimate`).
-  - `TaskScheduler` with bounded queues, $O(1)$ busy-resource dispatch across per-priority queues (`High > Normal > Low`), cooperative cancellation via `std::stop_token`, and terminal completion callbacks.
+  - `MemoryGovernor` with thread-safe logical byte-budget accounting, RAII `Reservation` handles, and reservation shrinking.
+  - `ResourceManager` with exclusive `Lease` semantics, deterministic LRU eviction outside locks, batch `trim_idle()`, bounded eviction retry rounds, optimistic admission revisions, and monotonic cost estimate updates (`raise_memory_estimate` / `try_raise_memory_estimate`).
+  - `TaskScheduler` with bounded queues, `O(1)` busy-resource lookup across per-priority queues (`High > Normal > Low`), cooperative cancellation via `std::stop_token`, and terminal completion callbacks.
   - `MemoryProbe` abstraction with `LinuxMemoryProbe` (`/proc/self/status`, `/proc/self/smaps_rollup`, `/proc/meminfo`) and `AppleMemoryProbe` (`task_info(TASK_VM_INFO)`, `sysctl(hw.memsize)`, `os_proc_available_memory`, `host_statistics64`).
   - `MemoryPressureController` for explicit pressure classification (`Normal`, `Low`, `Critical`, `Unknown`), headroom admission throttling, and optional critical idle trimming.
   - Pure `calibrate_memory()` estimator supporting PSS and RSS observation runs with safety-margin padding and overflow checks.
 - **Frozen C11 Shared ABI (`AllocWarden::CShared`, `SOVERSION 1`):**
   - Fixed-width C11 header (`src/alloc_warden/alloc_warden.h`) exporting exactly 32 `aw_*` symbols.
   - Strict dynamic symbol isolation via ELF `--version-script` (`alloc_warden_c.version`), Mach-O `-exported_symbols_list` (`alloc_warden_c.exports`), and Windows `__declspec(dllexport/dllimport)`.
-  - Input validation for `present <= 1`, `reserved == 0`, non-negative calibration timestamps, and `AW_BUSY` vs `AW_ESTIMATE_REJECTED` separation.
+  - Input validation for `present <= 1`, `reserved == 0`, positive (`> 0`) monotonic calibration timestamps, and `AW_BUSY` vs `AW_ESTIMATE_REJECTED` separation.
   - CMake `install()`/`export()` (`AllocWardenConfig.cmake`), Clang `module.modulemap`, and relocatable `pkg-config` manifests (`alloc_warden.pc`, `alloc_warden_c.pc`).
 - **Android / Kotlin Bindings (`bindings/android/`):**
   - Native JNI bridge (`bindings/android/CMakeLists.txt`, `alloc_warden_jni.cpp`) with daemon thread attachment, `std::shared_mutex` class caching, OOM-safe `destroy()` invocation, `INT64_MAX` estimate validation, embedded-NUL rejection, ELF symbol isolation (33 JNI symbols), and 16 KB ELF page-size alignment for Android 15+ (API 35).

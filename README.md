@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-    <img alt="Nazwa projektu" src="docs/assets/logo-dark.svg" width="700">
+    <img alt="AllocWarden" src="docs/assets/logo-dark.svg" width="700">
   </picture>
 </p>
 
