@@ -20,7 +20,7 @@ AllocWarden coordinates heavyweight native resources (on-device ML/LLM weights, 
 
 ## Quick Build & Test
 
-Requires CMake >= 3.24 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
+Requires CMake >= 3.22 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
 
 ```bash
 # C++20 core & tests

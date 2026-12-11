@@ -4,7 +4,7 @@
 
 ## Building with CMake
 
-Requires CMake >= 3.24 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
+Requires CMake >= 3.22 and a C++20 compiler (Clang 16+, GCC 12+, AppleClang 15+, or MSVC 19.36+).
 
 ```bash
 # Presets defined in CMakePresets.json: debug, release, sanitizers, tsan

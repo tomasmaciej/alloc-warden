@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.22)
 project(AllocWardenPackageConsumer LANGUAGES C CXX)
 
 find_package(AllocWarden 0.1 CONFIG REQUIRED)

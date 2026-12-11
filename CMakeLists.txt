@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.22)
 project(AllocWarden VERSION 0.1.0 LANGUAGES C CXX)
 
 option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
@@ -31,6 +31,37 @@ add_library(AllocWarden::Runtime ALIAS alloc_warden)
 target_compile_features(alloc_warden PUBLIC cxx_std_20)
 target_include_directories(alloc_warden PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
 target_link_libraries(alloc_warden PUBLIC Threads::Threads)
+include(CheckCXXSourceCompiles)
+set(_aw_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+check_cxx_source_compiles("
+    #include <stop_token>
+    #include <thread>
+    int main() {
+        std::stop_source src;
+        std::stop_token tok = src.get_token();
+        std::jthread t;
+        return tok.stop_requested() ? 1 : 0;
+    }
+" AW_HAS_JTHREAD_STOP_TOKEN)
+
+if(NOT AW_HAS_JTHREAD_STOP_TOKEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(CMAKE_REQUIRED_FLAGS "-std=c++20 -fexperimental-library")
+    check_cxx_source_compiles("
+        #include <stop_token>
+        #include <thread>
+        int main() {
+            std::stop_source src;
+            std::stop_token tok = src.get_token();
+            std::jthread t;
+            return tok.stop_requested() ? 1 : 0;
+        }
+    " AW_HAS_JTHREAD_EXPERIMENTAL)
+    if(AW_HAS_JTHREAD_EXPERIMENTAL)
+        target_compile_options(alloc_warden PUBLIC -fexperimental-library)
+    endif()
+endif()
+set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags}")
 set_target_properties(alloc_warden PROPERTIES
     EXPORT_NAME Runtime
     CXX_EXTENSIONS OFF
