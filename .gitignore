@@ -3,6 +3,11 @@ build/
 /compile_commands.json
 /.cache/
 
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+
 # Gradle / Kotlin / Android
 .gradle/
 .kotlin/
@@ -12,6 +17,8 @@ local.properties
 
 # IDEs & OS
 .idea/
+.vscode/
+.zed/
 *.iml
 *.swp
 .DS_Store

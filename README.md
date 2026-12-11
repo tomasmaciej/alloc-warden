@@ -43,3 +43,7 @@ ctest --preset release --output-on-failure
 | **[Android & Kotlin Guide](docs/android.md)** | NDK integration (16 KB alignment), Gradle modules, Coroutines API, `ComponentCallbacks2`, R8/ProGuard rules, and Android 14+ (API 34+) notes. |
 | **[Apple & Swift Guide](docs/apple-swift.md)** | SwiftPM setup, `AppleMemoryProbe`, Swift Concurrency (`async/await`), `AppleMemoryObserver`, and `swift test` / TSan verification. |
 | **[Changelog](CHANGELOG.md)** | Release history and `v0.1.0` highlights. |
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
