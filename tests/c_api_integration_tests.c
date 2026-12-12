@@ -172,6 +172,13 @@ static aw_memory_observation observation(int64_t at, uint64_t pss) {
     o.proportional = (aw_optional_bytes){pss, 1, 0};
     return o;
 }
+static aw_memory_observation rss_observation(int64_t at, uint64_t rss, aw_resident_source source) {
+    aw_memory_observation o = {0};
+    o.sampled_at_ns = at;
+    o.resident = (aw_optional_bytes){rss, 1, 0};
+    o.resident_source = source;
+    return o;
+}
 static void calibration(void) {
     aw_memory_observation load_samples[] = {observation(2, 190)};
     aw_memory_observation work_samples[] = {observation(4, 180)};
@@ -184,6 +191,20 @@ static void calibration(void) {
           r.observed.working_extra == 20);
     CHECK(r.recommended.resident == 168 && r.recommended.initialization_extra == 36 &&
           r.recommended.working_extra == 24);
+    /* Windows RSS source must be accepted consistently for RSS calibration. */
+    CHECK(AW_RESIDENT_WINDOWS_PROCESS_MEMORY == 4);
+    aw_memory_observation win_load[] = {
+        rss_observation(2, 190, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
+    aw_memory_observation win_work[] = {
+        rss_observation(4, 180, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
+    aw_calibration_run win_run = {
+        rss_observation(1, 20, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),  win_load, 1,
+        rss_observation(3, 160, AW_RESIDENT_WINDOWS_PROCESS_MEMORY), win_work, 1};
+    aw_calibration_options rss_opts = {AW_CALIBRATION_RSS, 0};
+    CHECK(aw_calibrate_memory(&win_run, (aw_memory_estimate){0}, &rss_opts, &r) == AW_OK);
+    CHECK(r.error == AW_CALIBRATION_OK && r.has_recommended);
+    CHECK(r.recommended.resident == 140 && r.recommended.initialization_extra == 30 &&
+          r.recommended.working_extra == 20);
     work_samples[0].sampled_at_ns = 2;
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &r) == AW_OK);
     CHECK(r.error == AW_CALIBRATION_INVALID_CHRONOLOGY && !r.has_recommended);
@@ -243,6 +264,10 @@ static void invalid(void) {
     run.baseline.resident_source = 999;
     run.resident.detail = 999;
     CHECK(aw_calibrate_memory(&run, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);
+    aw_calibration_run bad_source = {0};
+    bad_source.baseline.resident_source = AW_RESIDENT_WINDOWS_PROCESS_MEMORY + 1;
+    CHECK(aw_calibrate_memory(&bad_source, (aw_memory_estimate){0}, NULL, &cr) ==
+          AW_INVALID_ARGUMENT);
     aw_calibration_run bad_res = {0};
     bad_res.baseline.resident.reserved = 1;
     CHECK(aw_calibrate_memory(&bad_res, (aw_memory_estimate){0}, NULL, &cr) == AW_INVALID_ARGUMENT);

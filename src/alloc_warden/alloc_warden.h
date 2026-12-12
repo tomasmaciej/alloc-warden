@@ -204,7 +204,8 @@ enum {
     AW_RESIDENT_UNAVAILABLE = 0,
     AW_RESIDENT_PROCESS_STATUS = 1,
     AW_RESIDENT_SMAPS_ROLLUP = 2,
-    AW_RESIDENT_MACH_TASK_INFO = 3
+    AW_RESIDENT_MACH_TASK_INFO = 3,
+    AW_RESIDENT_WINDOWS_PROCESS_MEMORY = 4
 };
 typedef struct aw_optional_bytes {
     uint64_t value;
