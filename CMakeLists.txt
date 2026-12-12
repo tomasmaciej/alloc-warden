@@ -24,6 +24,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     list(APPEND ALLOC_WARDEN_SOURCES src/alloc_warden/linux_memory_probe.cpp)
 elseif(APPLE)
     list(APPEND ALLOC_WARDEN_SOURCES src/alloc_warden/apple_memory_probe.cpp)
+elseif(WIN32)
+    list(APPEND ALLOC_WARDEN_SOURCES src/alloc_warden/windows_memory_probe.cpp)
 endif()
 
 add_library(alloc_warden STATIC ${ALLOC_WARDEN_SOURCES})
@@ -31,37 +33,36 @@ add_library(AllocWarden::Runtime ALIAS alloc_warden)
 target_compile_features(alloc_warden PUBLIC cxx_std_20)
 target_include_directories(alloc_warden PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
 target_link_libraries(alloc_warden PUBLIC Threads::Threads)
-include(CheckCXXSourceCompiles)
-set(_aw_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
-set(CMAKE_REQUIRED_FLAGS "-std=c++20")
-check_cxx_source_compiles("
-    #include <stop_token>
-    #include <thread>
-    int main() {
-        std::stop_source src;
-        std::stop_token tok = src.get_token();
-        std::jthread t;
-        return tok.stop_requested() ? 1 : 0;
-    }
-" AW_HAS_JTHREAD_STOP_TOKEN)
 
-if(NOT AW_HAS_JTHREAD_STOP_TOKEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(CMAKE_REQUIRED_FLAGS "-std=c++20 -fexperimental-library")
-    check_cxx_source_compiles("
+set(AW_NEEDS_EXPERIMENTAL_LIBRARY OFF)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    include(CheckCXXSourceCompiles)
+    set(_aw_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(_aw_jthread_probe_code "
         #include <stop_token>
         #include <thread>
         int main() {
             std::stop_source src;
             std::stop_token tok = src.get_token();
-            std::jthread t;
+            std::jthread t([] {});
             return tok.stop_requested() ? 1 : 0;
         }
-    " AW_HAS_JTHREAD_EXPERIMENTAL)
-    if(AW_HAS_JTHREAD_EXPERIMENTAL)
-        target_compile_options(alloc_warden PUBLIC -fexperimental-library)
+    ")
+    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+    check_cxx_source_compiles("${_aw_jthread_probe_code}" AW_HAS_JTHREAD_STOP_TOKEN)
+    if(NOT AW_HAS_JTHREAD_STOP_TOKEN)
+        set(CMAKE_REQUIRED_FLAGS "-std=c++20 -fexperimental-library")
+        check_cxx_source_compiles("${_aw_jthread_probe_code}" AW_HAS_JTHREAD_EXPERIMENTAL)
+        if(AW_HAS_JTHREAD_EXPERIMENTAL)
+            set(AW_NEEDS_EXPERIMENTAL_LIBRARY ON)
+        endif()
     endif()
+    set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags}")
 endif()
-set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags}")
+if(AW_NEEDS_EXPERIMENTAL_LIBRARY)
+    target_compile_options(alloc_warden PUBLIC -fexperimental-library)
+endif()
+
 set_target_properties(alloc_warden PROPERTIES
     EXPORT_NAME Runtime
     CXX_EXTENSIONS OFF
@@ -71,23 +72,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
 elseif(APPLE)
     target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_APPLE_MEMORY_PROBE=1)
-endif()
-if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    include(CheckCXXSourceCompiles)
-    set(ALLOC_WARDEN_JTHREAD_TEST_CODE
-        "#include <thread>
-int main() { std::jthread t([] {}); return 0; }
-")
-    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
-    check_cxx_source_compiles("${ALLOC_WARDEN_JTHREAD_TEST_CODE}" ALLOC_WARDEN_HAS_NATIVE_JTHREAD)
-    if(NOT ALLOC_WARDEN_HAS_NATIVE_JTHREAD)
-        set(CMAKE_REQUIRED_FLAGS "-std=c++20 -fexperimental-library")
-        check_cxx_source_compiles("${ALLOC_WARDEN_JTHREAD_TEST_CODE}" ALLOC_WARDEN_HAS_EXPERIMENTAL_JTHREAD)
-        if(ALLOC_WARDEN_HAS_EXPERIMENTAL_JTHREAD)
-            target_compile_options(alloc_warden PUBLIC -fexperimental-library)
-        endif()
-    endif()
-    unset(CMAKE_REQUIRED_FLAGS)
+elseif(WIN32)
+    target_compile_definitions(alloc_warden PRIVATE ALLOC_WARDEN_HAS_WINDOWS_MEMORY_PROBE=1)
 endif()
 if(MSVC)
     target_compile_options(alloc_warden PRIVATE /W4)
@@ -108,6 +94,8 @@ if(ALLOC_WARDEN_BUILD_SHARED)
         target_compile_definitions(alloc_warden_shared PRIVATE ALLOC_WARDEN_HAS_LINUX_MEMORY_PROBE=1)
     elseif(APPLE)
         target_compile_definitions(alloc_warden_shared PRIVATE ALLOC_WARDEN_HAS_APPLE_MEMORY_PROBE=1)
+    elseif(WIN32)
+        target_compile_definitions(alloc_warden_shared PRIVATE ALLOC_WARDEN_HAS_WINDOWS_MEMORY_PROBE=1)
     endif()
     set_target_properties(alloc_warden_shared PROPERTIES
         OUTPUT_NAME alloc_warden_c
@@ -118,7 +106,7 @@ if(ALLOC_WARDEN_BUILD_SHARED)
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
     )
-    if(ALLOC_WARDEN_HAS_EXPERIMENTAL_JTHREAD)
+    if(AW_NEEDS_EXPERIMENTAL_LIBRARY)
         target_compile_options(alloc_warden_shared PRIVATE -fexperimental-library)
     endif()
     if(MSVC)
@@ -197,6 +185,8 @@ if(ALLOC_WARDEN_INSTALL)
         list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/linux_memory_probe.hpp)
     elseif(APPLE)
         list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/apple_memory_probe.hpp)
+    elseif(WIN32)
+        list(APPEND ALLOC_WARDEN_PUBLIC_HEADERS src/alloc_warden/windows_memory_probe.hpp)
     endif()
 
     install(FILES ${ALLOC_WARDEN_PUBLIC_HEADERS}
@@ -356,7 +346,12 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
         target_link_libraries(alloc_warden_memory_probe_tests PRIVATE AllocWarden::Runtime)
         foreach(test_name IN ITEMS memory_probe_basic memory_probe_detailed memory_probe_missing
                 memory_probe_malformed memory_probe_overflow memory_probe_partial
-                memory_probe_live memory_probe_budget_independence memory_probe_concurrent)
+                memory_probe_live memory_probe_budget_independence memory_probe_concurrent
+                memory_probe_cgroup_v2_limit memory_probe_cgroup_v2_unlimited
+                memory_probe_cgroup_v2_hierarchy memory_probe_cgroup_v2_over_limit
+                memory_probe_cgroup_v2_root_namespace memory_probe_cgroup_v2_malformed_and_missing
+                memory_probe_cgroup_v2_path_traversal memory_probe_cgroup_v2_hybrid_lines
+                memory_probe_cgroup_v2_pressure_integration memory_probe_cgroup_v2_disabled)
             add_test(NAME ${test_name} COMMAND alloc_warden_memory_probe_tests ${test_name})
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
         endforeach()
@@ -366,6 +361,20 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
         foreach(test_name IN ITEMS apple_probe_basic apple_probe_detailed
                 apple_probe_pressure apple_probe_concurrent)
             add_test(NAME ${test_name} COMMAND alloc_warden_apple_memory_probe_tests ${test_name})
+            set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
+    elseif(WIN32)
+        add_executable(alloc_warden_windows_memory_probe_tests tests/windows_memory_probe_tests.cpp)
+        target_link_libraries(alloc_warden_windows_memory_probe_tests PRIVATE AllocWarden::Runtime)
+        if(MSVC)
+            target_compile_options(alloc_warden_windows_memory_probe_tests PRIVATE /W4)
+        else()
+            target_compile_options(alloc_warden_windows_memory_probe_tests PRIVATE
+                -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+        endif()
+        foreach(test_name IN ITEMS windows_probe_basic windows_probe_detailed
+                windows_probe_pressure windows_probe_concurrent)
+            add_test(NAME ${test_name} COMMAND alloc_warden_windows_memory_probe_tests ${test_name})
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
         endforeach()
     endif()

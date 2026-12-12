@@ -10,7 +10,13 @@ namespace alloc_warden {
 
 enum class MemoryDetail { Basic, Detailed };
 
-enum class ResidentMemorySource { Unavailable, ProcessStatus, SmapsRollup, MachTaskInfo };
+enum class ResidentMemorySource {
+    Unavailable,
+    ProcessStatus,
+    SmapsRollup,
+    MachTaskInfo,
+    WindowsProcessMemory
+};
 
 struct ProcessMemory {
     std::optional<Bytes> resident;
