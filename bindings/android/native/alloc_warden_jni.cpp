@@ -582,7 +582,7 @@ bool decode_observation(const jlong* input, aw_memory_observation& output) noexc
         !decode_optional(input[11], input[12], output.available)) {
         return false;
     }
-    if (input[13] < AW_RESIDENT_UNAVAILABLE || input[13] > AW_RESIDENT_MACH_TASK_INFO ||
+    if (input[13] < AW_RESIDENT_UNAVAILABLE || input[13] > AW_RESIDENT_WINDOWS_PROCESS_MEMORY ||
         (input[14] != AW_MEMORY_BASIC && input[14] != AW_MEMORY_DETAILED)) {
         return false;
     }
