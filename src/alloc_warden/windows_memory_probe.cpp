@@ -12,8 +12,10 @@
 #define PSAPI_VERSION 2
 #endif
 
-#include <psapi.h>
+// clang-format off
 #include <windows.h>
+#include <psapi.h>
+// clang-format on
 
 namespace alloc_warden {
 
@@ -24,8 +26,9 @@ MemoryObservation WindowsMemoryProbe::sample(MemoryDetail detail) const {
     observation.sampled_at = std::chrono::steady_clock::now();
 
     PROCESS_MEMORY_COUNTERS counters{};
-    counters.cb = sizeof(counters);
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0) {
+    counters.cb = static_cast<DWORD>(sizeof(counters));
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters,
+                                static_cast<DWORD>(sizeof(counters))) != 0) {
         observation.process.resident = static_cast<Bytes>(counters.WorkingSetSize);
         observation.process.resident_source = ResidentMemorySource::WindowsProcessMemory;
         if (counters.PeakWorkingSetSize > 0) {
@@ -34,7 +37,7 @@ MemoryObservation WindowsMemoryProbe::sample(MemoryDetail detail) const {
     }
 
     MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
+    status.dwLength = static_cast<DWORD>(sizeof(status));
     if (GlobalMemoryStatusEx(&status) != 0) {
         if (status.ullTotalPhys > 0) {
             observation.device.total = static_cast<Bytes>(status.ullTotalPhys);

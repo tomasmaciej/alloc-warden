@@ -20,7 +20,7 @@ _Static_assert(sizeof(aw_calibration_result) == 64, "calibration result ABI");
 _Static_assert(sizeof(aw_pressure_result) == 160, "pressure result ABI");
 _Static_assert(sizeof(aw_pressure_controller_options) == 32, "pressure controller options ABI");
 _Static_assert(sizeof(aw_manager_stats) == 88, "manager stats ABI");
-_Static_assert(sizeof(aw_scheduler_stats) == 96, "scheduler stats ABI");
+_Static_assert(sizeof(aw_scheduler_stats) == 104, "scheduler stats ABI");
 
 typedef struct fixture {
     unsigned loads, destroys, calls;
@@ -149,11 +149,15 @@ static void admission(void) {
 static void probe(void) {
     aw_memory_probe* p = NULL;
     aw_status status = aw_memory_probe_create(&p);
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(_WIN32)
+    CHECK(status == AW_OK && p);
+#else
     if (status == AW_UNSUPPORTED) {
         CHECK(!p);
         return;
     }
     CHECK(status == AW_OK && p);
+#endif
     aw_memory_observation o;
     CHECK(aw_memory_probe_sample(p, AW_MEMORY_BASIC, &o) == AW_OK);
     CHECK(o.sampled_at_ns != 0 && o.detail == AW_MEMORY_BASIC);
@@ -329,8 +333,31 @@ static void invalid(void) {
     bad_pc_opts.trim_on_critical = 2;
     CHECK(aw_pressure_controller_create(&bad_pc_opts, &pc) == AW_INVALID_ARGUMENT && !pc);
     CHECK(aw_pressure_controller_create(NULL, NULL) == AW_INVALID_ARGUMENT);
+    aw_memory_pressure lp = AW_PRESSURE_CRITICAL;
+    CHECK(aw_pressure_controller_last_pressure(NULL, &lp) == AW_INVALID_ARGUMENT &&
+          lp == AW_PRESSURE_UNKNOWN);
+    CHECK(aw_pressure_controller_create(NULL, &pc) == AW_OK && pc != NULL);
+    CHECK(aw_pressure_controller_last_pressure(pc, NULL) == AW_INVALID_ARGUMENT);
     aw_pressure_result pr = {0};
-    CHECK(aw_pressure_controller_refresh(NULL, m, NULL, &pr) == AW_INVALID_ARGUMENT);
+    pr.pressure = AW_PRESSURE_CRITICAL;
+    pr.applied = 1;
+    CHECK(aw_pressure_controller_refresh(NULL, m, NULL, &pr) == AW_INVALID_ARGUMENT &&
+          pr.pressure == AW_PRESSURE_UNKNOWN && pr.applied == 0);
+    pr.pressure = AW_PRESSURE_CRITICAL;
+    CHECK(aw_pressure_controller_refresh(pc, m, NULL, &pr) == AW_INVALID_ARGUMENT &&
+          pr.pressure == AW_PRESSURE_UNKNOWN);
+    CHECK(aw_pressure_controller_refresh(pc, m, NULL, NULL) == AW_INVALID_ARGUMENT);
+    aw_memory_probe* probe_for_invalid = NULL;
+    if (aw_memory_probe_create(&probe_for_invalid) == AW_OK && probe_for_invalid != NULL) {
+        pr.pressure = AW_PRESSURE_CRITICAL;
+        CHECK(aw_pressure_controller_refresh(pc, NULL, probe_for_invalid, &pr) ==
+                  AW_INVALID_ARGUMENT &&
+              pr.pressure == AW_PRESSURE_UNKNOWN);
+        CHECK(aw_pressure_controller_refresh(pc, m, probe_for_invalid, NULL) ==
+              AW_INVALID_ARGUMENT);
+        aw_memory_probe_destroy(probe_for_invalid);
+    }
+    aw_pressure_controller_destroy(pc);
     aw_pressure_controller_destroy(NULL);
     aw_scheduler_destroy(s);
     aw_manager_destroy(m);
@@ -495,10 +522,13 @@ static void stats(void) {
     CHECK(ms.rejections_unknown == 1 && ms.evictions_manual == 1);
     CHECK(ms.loads_failed == 0 && ms.evictions_lru == 0 && ms.evictions_trim == 0);
 
+    CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
+
     aw_scheduler_stats ss;
     CHECK(aw_scheduler_get_stats(s, &ss) == AW_OK);
-    CHECK(ss.submitted == 5 && ss.completed == 2 && ss.resource_unavailable == 1 &&
-          ss.failed == 1 && ss.stopped == 1 && ss.cancelled == 0 && ss.queue_full == 0);
+    CHECK(ss.submitted == 5 && ss.dispatched == 4 && ss.completed == 2 &&
+          ss.resource_unavailable == 1 && ss.failed == 1 && ss.stopped == 1 && ss.cancelled == 0 &&
+          ss.queue_full == 0);
     CHECK(ss.pending_current == 0 && ss.running_current == 0 && ss.pending_peak >= 1);
     CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
 
@@ -519,10 +549,13 @@ static void pressure_controller(void) {
     aw_pressure_controller* ctrl = NULL;
     aw_pressure_controller_options opts = {UINT64_MAX, 0, 1024ULL * 1024ULL, 5000, 1};
     CHECK(aw_pressure_controller_create(&opts, &ctrl) == AW_OK && ctrl != NULL);
+    aw_memory_pressure lp = AW_PRESSURE_CRITICAL;
+    CHECK(aw_pressure_controller_last_pressure(ctrl, &lp) == AW_OK && lp == AW_PRESSURE_UNKNOWN);
     aw_pressure_result r;
     CHECK(aw_pressure_controller_refresh(ctrl, m, p, &r) == AW_OK);
     CHECK(r.applied && r.admission.remaining.present && r.admission.remaining.value == 0);
     CHECK(r.pressure == AW_PRESSURE_CRITICAL || r.pressure == AW_PRESSURE_UNKNOWN);
+    CHECK(aw_pressure_controller_last_pressure(ctrl, &lp) == AW_OK && lp == r.pressure);
     aw_pressure_controller_destroy(ctrl);
 
     /* Default (NULL) options path. */

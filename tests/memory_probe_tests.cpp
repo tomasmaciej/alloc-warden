@@ -468,6 +468,88 @@ void memory_probe_cgroup_v2_disabled() {
     CHECK(obs.device.available == 6 * GiB);
 }
 
+void memory_probe_cgroup_v2_inactive_file() {
+    ProcFixture fixture;
+    // Host has 16 GiB free; container limit is 512 MiB with 480 MiB current, of which
+    // 400 MiB is reclaimable inactive_file (e.g. mmap/page cache from model loading).
+    fixture.write("meminfo", "MemTotal: 16777216 kB\nMemAvailable: 16777216 kB\n");
+    fixture.write("self/cgroup", "0::/model_ctr\n");
+    fixture.write_cgroup("model_ctr/memory.max", std::to_string(512 * MiB) + "\n");
+    fixture.write_cgroup("model_ctr/memory.current", std::to_string(480 * MiB) + "\n");
+    fixture.write_cgroup("model_ctr/memory.stat", "anon 83886080\nfile 419430400\ninactive_file " +
+                                                      std::to_string(400 * MiB) +
+                                                      "\nactive_file 0\n");
+
+    const LinuxMemoryProbe probe(fixture.root, fixture.cgroup_root);
+    auto obs = probe.sample();
+    CHECK(obs.device.total == 512 * MiB);
+    // Effective usage = 480 - 400 = 80 MiB -> available = 512 - 80 = 432 MiB.
+    CHECK(obs.device.available == 432 * MiB);
+
+    // Pressure controller must classify Normal (not false Critical) with 432 MiB available.
+    ResourceManager manager(256 * MiB);
+    MemoryPressureController controller({
+        .safety_reserve = 64 * MiB,
+        .low_headroom = 64 * MiB,
+        .max_sample_age = std::chrono::milliseconds(5000),
+        .trim_on_critical = true,
+    });
+    const auto res = controller.refresh(manager, probe);
+    CHECK(res.applied.has_value() && res.pressure == MemoryPressure::Normal);
+    CHECK(res.observed_headroom == 368 * MiB);
+
+    // Transient kernel race where inactive_file > memory.current clamps effective usage to 0.
+    fixture.write_cgroup("model_ctr/memory.stat",
+                         "inactive_file " + std::to_string(600 * MiB) + "\n");
+    obs = probe.sample();
+    CHECK(obs.device.total == 512 * MiB);
+    CHECK(obs.device.available == 512 * MiB);
+
+    // Malformed inactive_file falls back conservatively to 0 reclaimable bytes.
+    fixture.write_cgroup("model_ctr/memory.stat", "inactive_file not_a_number\n");
+    obs = probe.sample();
+    CHECK(obs.device.total == 512 * MiB);
+    CHECK(obs.device.available == 32 * MiB);
+
+    // Missing memory.current still fails closed even if memory.stat has inactive_file.
+    fixture.write_cgroup("model_ctr/memory.stat",
+                         "inactive_file " + std::to_string(400 * MiB) + "\n");
+    fs::remove(fixture.cgroup_root / "model_ctr/memory.current");
+    obs = probe.sample();
+    CHECK(obs.device.total == 512 * MiB);
+    CHECK(!obs.device.available.has_value());
+}
+
+void memory_probe_cgroup_v2_host_namespace_fallback() {
+    ProcFixture fixture;
+    // Simulate cgroupns=host: /proc/self/cgroup reports a host-side path that does not exist
+    // under cgroup_root, while cgroup_root itself is mounted directly to the container cgroup.
+    fixture.write("meminfo", "MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n");
+    fixture.write("self/cgroup", "0::/system.slice/docker-abcdef123456.scope\n");
+    fixture.write_cgroup("memory.max", std::to_string(1 * GiB) + "\n");
+    fixture.write_cgroup("memory.current", std::to_string(512 * MiB) + "\n");
+    fixture.write_cgroup("memory.stat", "inactive_file " + std::to_string(128 * MiB) + "\n");
+
+    const LinuxMemoryProbe probe(fixture.root, fixture.cgroup_root);
+    auto obs = probe.sample();
+    CHECK(obs.device.total == 1 * GiB);
+    // Effective usage = 512 - 128 = 384 MiB -> headroom = 640 MiB.
+    CHECK(obs.device.available == 640 * MiB);
+
+    // Path traversal must still be rejected without falling back to cgroup_root.
+    fixture.write("self/cgroup", "0::/../escaped\n");
+    obs = probe.sample();
+    CHECK(obs.device.total == 16 * GiB);
+    CHECK(obs.device.available == 12 * GiB);
+
+    // Unlimited root memory.max falls back cleanly to /proc/meminfo.
+    fixture.write("self/cgroup", "0::/system.slice/docker-abcdef123456.scope\n");
+    fixture.write_cgroup("memory.max", "max\n");
+    obs = probe.sample();
+    CHECK(obs.device.total == 16 * GiB);
+    CHECK(obs.device.available == 12 * GiB);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -493,6 +575,9 @@ int main(int argc, char** argv) {
         {"memory_probe_cgroup_v2_pressure_integration",
          memory_probe_cgroup_v2_pressure_integration},
         {"memory_probe_cgroup_v2_disabled", memory_probe_cgroup_v2_disabled},
+        {"memory_probe_cgroup_v2_inactive_file", memory_probe_cgroup_v2_inactive_file},
+        {"memory_probe_cgroup_v2_host_namespace_fallback",
+         memory_probe_cgroup_v2_host_namespace_fallback},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

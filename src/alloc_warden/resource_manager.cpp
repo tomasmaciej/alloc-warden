@@ -166,6 +166,7 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         lock.lock();
         slot.transition = ResourceState::Unloaded;
         ++*admission_revision_;
+        ++stats_.acquire_misses;
         if (!entry) {
             ++stats_.loads_failed;
             return {AcquireError::LoadFailed, {}};
@@ -175,7 +176,6 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         assert(shrunk);
         (void)shrunk;
         ++stats_.loads_succeeded;
-        ++stats_.acquire_misses;
         return {AcquireError::None, Lease(slot.loaded, std::move(*transient))};
     }
 }

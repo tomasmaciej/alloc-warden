@@ -67,6 +67,22 @@ std::optional<std::string> read_first_line(const std::filesystem::path& path) {
     return line;
 }
 
+std::optional<Bytes> read_cgroup_inactive_file(const std::filesystem::path& dir) {
+    std::ifstream input(dir / "memory.stat");
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::string_view text = trim(line);
+        const auto sep = text.find_first_of(" \t");
+        if (sep == std::string_view::npos) {
+            continue;
+        }
+        if (text.substr(0, sep) == "inactive_file") {
+            return parse_bytes(text.substr(sep + 1));
+        }
+    }
+    return std::nullopt;
+}
+
 template <typename Visitor>
 void read_fields(const std::filesystem::path& path, Visitor&& visit) {
     std::ifstream input(path);
@@ -146,7 +162,13 @@ std::optional<CgroupMemoryLimits> query_cgroup_v2_limits(const std::filesystem::
 
     std::error_code ec;
     if (!std::filesystem::is_directory(hierarchy.back(), ec) || ec) {
-        return std::nullopt;
+        // In cgroupns=host containers, /proc/self/cgroup may report a host-side path while
+        // cgroup_root itself is mounted directly to the container's cgroup directory.
+        if (!read_first_line(cgroup_root / "memory.max").has_value()) {
+            return std::nullopt;
+        }
+        hierarchy.clear();
+        hierarchy.push_back(cgroup_root);
     }
 
     CgroupMemoryLimits result;
@@ -171,7 +193,11 @@ std::optional<CgroupMemoryLimits> query_cgroup_v2_limits(const std::filesystem::
             result.current_missing = true;
             continue;
         }
-        const Bytes headroom = *limit > *usage ? *limit - *usage : 0;
+        // Exclude reclaimable inactive file cache (consistent with cAdvisor/JVM/Go).
+        // Missing or malformed memory.stat falls back conservatively to 0 reclaimable bytes.
+        const Bytes inactive_file = read_cgroup_inactive_file(dir).value_or(0);
+        const Bytes effective_usage = *usage > inactive_file ? *usage - inactive_file : 0;
+        const Bytes headroom = *limit > effective_usage ? *limit - effective_usage : 0;
         result.available = result.available ? std::min(*result.available, headroom) : headroom;
     }
 

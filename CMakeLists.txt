@@ -38,6 +38,7 @@ set(AW_NEEDS_EXPERIMENTAL_LIBRARY OFF)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     include(CheckCXXSourceCompiles)
     set(_aw_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(_aw_saved_required_libraries "${CMAKE_REQUIRED_LIBRARIES}")
     set(_aw_jthread_probe_code "
         #include <stop_token>
         #include <thread>
@@ -48,19 +49,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
             return tok.stop_requested() ? 1 : 0;
         }
     ")
-    set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+    list(APPEND CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+    set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags} -std=c++20")
     check_cxx_source_compiles("${_aw_jthread_probe_code}" AW_HAS_JTHREAD_STOP_TOKEN)
     if(NOT AW_HAS_JTHREAD_STOP_TOKEN)
-        set(CMAKE_REQUIRED_FLAGS "-std=c++20 -fexperimental-library")
+        set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags} -std=c++20 -fexperimental-library")
         check_cxx_source_compiles("${_aw_jthread_probe_code}" AW_HAS_JTHREAD_EXPERIMENTAL)
         if(AW_HAS_JTHREAD_EXPERIMENTAL)
             set(AW_NEEDS_EXPERIMENTAL_LIBRARY ON)
         endif()
     endif()
     set(CMAKE_REQUIRED_FLAGS "${_aw_saved_required_flags}")
+    set(CMAKE_REQUIRED_LIBRARIES "${_aw_saved_required_libraries}")
 endif()
 if(AW_NEEDS_EXPERIMENTAL_LIBRARY)
     target_compile_options(alloc_warden PUBLIC -fexperimental-library)
+    target_link_options(alloc_warden PUBLIC -fexperimental-library)
 endif()
 
 set_target_properties(alloc_warden PROPERTIES
@@ -108,6 +112,7 @@ if(ALLOC_WARDEN_BUILD_SHARED)
     )
     if(AW_NEEDS_EXPERIMENTAL_LIBRARY)
         target_compile_options(alloc_warden_shared PRIVATE -fexperimental-library)
+        target_link_options(alloc_warden_shared PRIVATE -fexperimental-library)
     endif()
     if(MSVC)
         target_compile_options(alloc_warden_shared PRIVATE /W4)
@@ -311,7 +316,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
             lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic
             unregister_lifecycle unregister_transitions unregister_during_eviction set_estimate
-            manager_stats)
+            set_estimate_transitions manager_stats)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -333,7 +338,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             pressure_credit pressure_logical_budget pressure_trim pressure_inflight
             pressure_failed_factory pressure_sample_race pressure_parallel pressure_scheduler pressure_limits
             pressure_extreme_timestamp pressure_hysteresis_transitions
-            pressure_hysteresis_edge_cases)
+            pressure_hysteresis_edge_cases pressure_hysteresis_concurrent_refresh)
         add_test(NAME ${test_name} COMMAND alloc_warden_memory_pressure_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -356,7 +361,9 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
                 memory_probe_cgroup_v2_hierarchy memory_probe_cgroup_v2_over_limit
                 memory_probe_cgroup_v2_root_namespace memory_probe_cgroup_v2_malformed_and_missing
                 memory_probe_cgroup_v2_path_traversal memory_probe_cgroup_v2_hybrid_lines
-                memory_probe_cgroup_v2_pressure_integration memory_probe_cgroup_v2_disabled)
+                memory_probe_cgroup_v2_pressure_integration memory_probe_cgroup_v2_disabled
+                memory_probe_cgroup_v2_inactive_file
+                memory_probe_cgroup_v2_host_namespace_fallback)
             add_test(NAME ${test_name} COMMAND alloc_warden_memory_probe_tests ${test_name})
             set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
         endforeach()

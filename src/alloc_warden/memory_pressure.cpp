@@ -95,42 +95,58 @@ MemoryPressureController::MemoryPressureController(MemoryPressureOptions options
     }
 }
 
-MemoryPressureController::MemoryPressureController(const MemoryPressureController& other) noexcept
-    : options_(other.options_),
-      last_pressure_(other.last_pressure_.load(std::memory_order_acquire)) {}
+MemoryPressureController::MemoryPressureController(const MemoryPressureController& other)
+    : options_(other.options_) {
+    std::lock_guard lock(other.state_mutex_);
+    last_pressure_ = other.last_pressure_;
+    last_revision_ = other.last_revision_;
+    has_last_revision_ = other.has_last_revision_;
+}
 
 MemoryPressureController& MemoryPressureController::operator=(
-    const MemoryPressureController& other) noexcept {
+    const MemoryPressureController& other) {
     if (this != &other) {
+        std::scoped_lock lock(state_mutex_, other.state_mutex_);
         options_ = other.options_;
-        last_pressure_.store(other.last_pressure_.load(std::memory_order_acquire),
-                             std::memory_order_release);
+        last_pressure_ = other.last_pressure_;
+        last_revision_ = other.last_revision_;
+        has_last_revision_ = other.has_last_revision_;
     }
     return *this;
 }
 
-MemoryPressureController::MemoryPressureController(MemoryPressureController&& other) noexcept
-    : options_(other.options_),
-      last_pressure_(other.last_pressure_.load(std::memory_order_acquire)) {}
+MemoryPressureController::MemoryPressureController(MemoryPressureController&& other)
+    : options_(other.options_) {
+    std::lock_guard lock(other.state_mutex_);
+    last_pressure_ = other.last_pressure_;
+    last_revision_ = other.last_revision_;
+    has_last_revision_ = other.has_last_revision_;
+}
 
-MemoryPressureController& MemoryPressureController::operator=(
-    MemoryPressureController&& other) noexcept {
+MemoryPressureController& MemoryPressureController::operator=(MemoryPressureController&& other) {
     if (this != &other) {
+        std::scoped_lock lock(state_mutex_, other.state_mutex_);
         options_ = other.options_;
-        last_pressure_.store(other.last_pressure_.load(std::memory_order_acquire),
-                             std::memory_order_release);
+        last_pressure_ = other.last_pressure_;
+        last_revision_ = other.last_revision_;
+        has_last_revision_ = other.has_last_revision_;
     }
     return *this;
 }
 
-MemoryPressure MemoryPressureController::last_pressure() const noexcept {
-    return last_pressure_.load(std::memory_order_acquire);
+MemoryPressure MemoryPressureController::last_pressure() const {
+    std::lock_guard lock(state_mutex_);
+    return last_pressure_;
 }
 
 MemoryPressureResult MemoryPressureController::refresh(ResourceManager& manager,
                                                        const MemoryProbe& probe) const {
     const auto revision = manager.admission().revision;
-    const auto previous = last_pressure_.load(std::memory_order_acquire);
+    MemoryPressure previous = MemoryPressure::Unknown;
+    {
+        std::lock_guard lock(state_mutex_);
+        previous = last_pressure_;
+    }
     MemoryPressureResult result;
     try {
         result.observation = probe.sample(MemoryDetail::Basic);
@@ -149,7 +165,12 @@ MemoryPressureResult MemoryPressureController::refresh(ResourceManager& manager,
     }
     result.applied = manager.update_admission_limit(revision, result.observed_headroom);
     if (result.applied && result.pressure != MemoryPressure::Unknown) {
-        last_pressure_.store(result.pressure, std::memory_order_release);
+        std::lock_guard lock(state_mutex_);
+        if (!has_last_revision_ || result.applied->revision > last_revision_) {
+            last_revision_ = result.applied->revision;
+            last_pressure_ = result.pressure;
+            has_last_revision_ = true;
+        }
     }
     if (result.applied && result.pressure == MemoryPressure::Critical &&
         options_.trim_on_critical) {

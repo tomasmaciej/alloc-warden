@@ -1,8 +1,9 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <mutex>
 #include <optional>
 
 #include "alloc_warden/memory_probe.hpp"
@@ -32,32 +33,38 @@ struct MemoryPressureResult {
     std::size_t evicted = 0;
 };
 
-// Explicit polling, no background thread. Use one controller/polling loop per manager.
+// Explicit polling, no background thread. Use one controller per manager (serialized polling
+// gives the most deterministic hysteresis transitions). Calls to refresh() and last_pressure()
+// on a live controller are thread-safe: hysteresis state is tied to the applied admission
+// revision so concurrent refreshes cannot roll back newer pressure transitions. Destruction
+// must not race with member calls.
 // This is an advisory admission gate, not a physical memory cap or an OOM guarantee.
-// Retains the last applied non-Unknown pressure state to apply hysteresis across refreshes.
 class MemoryPressureController final {
    public:
     explicit MemoryPressureController(MemoryPressureOptions options = {});
-    MemoryPressureController(const MemoryPressureController& other) noexcept;
-    MemoryPressureController& operator=(const MemoryPressureController& other) noexcept;
-    MemoryPressureController(MemoryPressureController&& other) noexcept;
-    MemoryPressureController& operator=(MemoryPressureController&& other) noexcept;
+    MemoryPressureController(const MemoryPressureController& other);
+    MemoryPressureController& operator=(const MemoryPressureController& other);
+    MemoryPressureController(MemoryPressureController&& other);
+    MemoryPressureController& operator=(MemoryPressureController&& other);
 
     // Last applied non-Unknown pressure level, or Unknown before the first applied valid sample.
-    [[nodiscard]] MemoryPressure last_pressure() const noexcept;
+    [[nodiscard]] MemoryPressure last_pressure() const;
 
     // Missing, inconsistent or stale observations close the gate (Unknown) without clearing
     // hysteresis memory. Probe exceptions close the gate if the revision is still current, then
     // propagate. A critical observation (including one retained by hysteresis) keeps the gate
     // closed and may trim idle resources; only a new sample restores credit.
-    // The sample and native destruction run outside the manager lock.
+    // The sample and native destruction run outside any lock.
     // Refresh before new work: age is checked at refresh, not continuously thereafter.
     [[nodiscard]] MemoryPressureResult refresh(ResourceManager& manager,
                                                const MemoryProbe& probe) const;
 
    private:
     MemoryPressureOptions options_;
-    mutable std::atomic<MemoryPressure> last_pressure_{MemoryPressure::Unknown};
+    mutable std::mutex state_mutex_;
+    mutable MemoryPressure last_pressure_ = MemoryPressure::Unknown;
+    mutable std::uint64_t last_revision_ = 0;
+    mutable bool has_last_revision_ = false;
 };
 
 }  // namespace alloc_warden

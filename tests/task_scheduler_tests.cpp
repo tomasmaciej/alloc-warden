@@ -621,8 +621,8 @@ void scheduler_stats() {
     TaskScheduler scheduler(manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 2});
 
     auto st = scheduler.stats();
-    CHECK(st.submitted == 0 && st.completed == 0 && st.cancelled == 0 && st.failed == 0 &&
-          st.resource_unavailable == 0 && st.queue_full == 0 && st.stopped == 0 &&
+    CHECK(st.submitted == 0 && st.dispatched == 0 && st.completed == 0 && st.cancelled == 0 &&
+          st.failed == 0 && st.resource_unavailable == 0 && st.queue_full == 0 && st.stopped == 0 &&
           st.pending_current == 0 && st.running_current == 0 && st.pending_peak == 0 &&
           st.total_queue_wait_ns == 0 && st.max_queue_wait_ns == 0);
 
@@ -655,16 +655,16 @@ void scheduler_stats() {
     std::this_thread::sleep_for(5ms);
 
     st = scheduler.stats();
-    CHECK(st.submitted == 4 && st.running_current == 1 && st.pending_current == 2 &&
-          st.pending_peak == 2 && st.queue_full == 1);
+    CHECK(st.submitted == 4 && st.dispatched == 1 && st.running_current == 1 &&
+          st.pending_current == 2 && st.pending_peak == 2 && st.queue_full == 1);
     CHECK(st.submitted == st.completed + st.cancelled + st.failed + st.resource_unavailable +
                               st.queue_full + st.stopped + st.pending_current + st.running_current);
 
-    // Cancel one pending task.
+    // Cancel one pending task (never dispatched).
     CHECK(queued_cancel.cancel());
     CHECK(result(queued_cancel).status == TaskStatus::Cancelled);
     st = scheduler.stats();
-    CHECK(st.pending_current == 1 && st.cancelled == 1);
+    CHECK(st.pending_current == 1 && st.cancelled == 1 && st.dispatched == 1);
 
     // Release blocker: blocker and queued_run both complete.
     gate.release();
@@ -672,32 +672,40 @@ void scheduler_stats() {
     completed(queued_run);
     CHECK(observed_post_complete_stats.load());
 
-    // Trigger Failed and ResourceUnavailable.
+    // Trigger Failed and ResourceUnavailable (both dispatched).
     auto bad =
         scheduler.submit("a", [](Resource&, std::stop_token) { throw std::runtime_error("boom"); });
     CHECK(result(bad).status == TaskStatus::Failed);
     auto missing = scheduler.submit("missing", noop);
     CHECK(result(missing).status == TaskStatus::ResourceUnavailable);
 
-    // Trigger running cancel and Stopped.
+    // Block worker and queue 2 pending tasks, then call request_stop() with a non-empty queue.
     Gate gate2;
     std::latch entered2(1);
-    auto cancel_running = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+    auto running_on_stop = scheduler.submit("a", [&](Resource&, std::stop_token token) {
         entered2.count_down();
         gate2.wait(token);
     });
     entered2.wait();
-    CHECK(cancel_running.cancel());
-    CHECK(result(cancel_running).status == TaskStatus::Cancelled);
+    auto drained_1 = scheduler.submit("a", noop, TaskPriority::High);
+    auto drained_2 = scheduler.submit("a", noop, TaskPriority::Low);
 
     scheduler.request_stop();
+    CHECK(result(running_on_stop).status == TaskStatus::Cancelled);
+    CHECK(result(drained_1).status == TaskStatus::Cancelled);
+    CHECK(result(drained_2).status == TaskStatus::Cancelled);
+
     auto stopped = scheduler.submit("a", noop);
     CHECK(result(stopped).status == TaskStatus::Stopped);
 
     st = scheduler.stats();
-    CHECK(st.submitted == 8);
+    // 10 submitted: blocker(comp), queued_cancel(canc), queued_run(comp), full(qfull),
+    // bad(fail), missing(res_unavail), running_on_stop(canc), drained_1(canc), drained_2(canc),
+    // stopped(stopped). Dispatched = 5 (blocker, queued_run, bad, missing, running_on_stop).
+    CHECK(st.submitted == 10);
+    CHECK(st.dispatched == 5);
     CHECK(st.completed == 2);
-    CHECK(st.cancelled == 2);
+    CHECK(st.cancelled == 4);
     CHECK(st.failed == 1);
     CHECK(st.resource_unavailable == 1);
     CHECK(st.queue_full == 1);

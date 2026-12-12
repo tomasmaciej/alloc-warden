@@ -187,6 +187,7 @@ AW_API aw_status aw_scheduler_request_stop(aw_scheduler* scheduler);
 /* Lifetime scheduler counters and live queue gauges captured atomically. */
 typedef struct aw_scheduler_stats {
     uint64_t submitted;
+    uint64_t dispatched;
     uint64_t completed;
     uint64_t cancelled;
     uint64_t failed;
@@ -306,7 +307,10 @@ AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memor
                                              const aw_pressure_options* options,
                                              aw_pressure_result* out_result);
 /* Stateful pressure controller supporting hysteresis across refreshes. NULL options
- * selects core defaults. Controller destruction must not race with refresh calls. */
+ * selects core defaults. Use one controller per manager; serialized polling provides
+ * deterministic hysteresis transitions. Calls to refresh and last_pressure on a live
+ * controller are thread-safe (stale concurrent refreshes cannot roll back newer hysteresis
+ * state). Controller destruction must not race with refresh or last_pressure calls. */
 typedef struct aw_pressure_controller aw_pressure_controller;
 typedef struct aw_pressure_controller_options {
     uint64_t safety_reserve;
@@ -318,6 +322,8 @@ typedef struct aw_pressure_controller_options {
 AW_API aw_status aw_pressure_controller_create(const aw_pressure_controller_options* options,
                                                aw_pressure_controller** out_controller);
 AW_API void aw_pressure_controller_destroy(aw_pressure_controller* controller);
+AW_API aw_status aw_pressure_controller_last_pressure(const aw_pressure_controller* controller,
+                                                      aw_memory_pressure* out_pressure);
 AW_API aw_status aw_pressure_controller_refresh(aw_pressure_controller* controller,
                                                 aw_manager* manager, const aw_memory_probe* probe,
                                                 aw_pressure_result* out_result);
