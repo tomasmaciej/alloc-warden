@@ -444,4 +444,269 @@ class AllocWardenKotlinTest {
             }
         }
     }
+
+    @Test
+    fun managerStatsCoversAllRejectionAndEvictionPathsAndErrorValidation() {
+        AllocWarden.createManager(2L * 1024 * 1024, EvictionPolicy.LRU).use { manager ->
+            manager.register(
+                id = "a",
+                estimate = MemoryEstimate(residentBytes = 1024L * 1024),
+                load = { DummyModel("a") },
+                destroy = {},
+            )
+            manager.register(
+                id = "b",
+                estimate = MemoryEstimate(residentBytes = 1024L * 1024, workingExtraBytes = 512L * 1024),
+                load = { DummyModel("b") },
+                destroy = {},
+            )
+            manager.register(
+                id = "huge",
+                estimate = MemoryEstimate(residentBytes = 3L * 1024 * 1024),
+                load = { DummyModel("huge") },
+                destroy = {},
+            )
+
+            // Trigger Busy while "a" is leased, then leave "a" idle (Ready).
+            manager.useLease<DummyModel, Unit>("a") {
+                assertEquals(
+                    AllocWardenStatus.BUSY,
+                    assertFailsWith<AllocWardenException> { manager.acquire<DummyModel>("a") }.status,
+                )
+            }
+            // Trigger BudgetExceeded on "huge".
+            assertEquals(
+                AllocWardenStatus.BUDGET_EXCEEDED,
+                assertFailsWith<AllocWardenException> { manager.acquire<DummyModel>("huge") }.status,
+            )
+            // Trigger LRU eviction of "a" by acquiring "b" (1.5 MiB > 1 MiB available).
+            manager.useLease<DummyModel, Unit>("b") { model ->
+                assertEquals("b", model.name)
+            }
+            // Trigger MemoryPressure by setting admission headroom to 0.
+            val adm = manager.admission()
+            manager.updateAdmission(adm.revision, 0L)
+            assertEquals(
+                AllocWardenStatus.MEMORY_PRESSURE,
+                assertFailsWith<AllocWardenException> { manager.acquire<DummyModel>("a") }.status,
+            )
+
+            val stats = manager.stats()
+            assertEquals(1L, stats.evictionsLru)
+            assertEquals(1L, stats.rejectionsBusy)
+            assertEquals(1L, stats.rejectionsBudget)
+            assertEquals(1L, stats.rejectionsPressure)
+
+            // Validation errors for setEstimate and unregister.
+            assertFailsWith<IllegalArgumentException> {
+                manager.setEstimate("", MemoryEstimate(residentBytes = 64L))
+            }
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> {
+                    manager.setEstimate("missing", MemoryEstimate(residentBytes = 64L))
+                }.status,
+            )
+            assertEquals(
+                AllocWardenStatus.INVALID_ARGUMENT,
+                assertFailsWith<AllocWardenException> {
+                    manager.setEstimate("bad\u0000id", MemoryEstimate(residentBytes = 64L))
+                }.status,
+            )
+            assertFailsWith<IllegalArgumentException> { manager.unregister("") }
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> { manager.unregister("missing") }.status,
+            )
+            assertEquals(
+                AllocWardenStatus.INVALID_ARGUMENT,
+                assertFailsWith<AllocWardenException> { manager.unregister("bad\u0000id") }.status,
+            )
+        }
+
+        // Calibration with ResidentMemorySource.WINDOWS_PROCESS_MEMORY.
+        fun winRss(ts: Long, rss: Long): MemoryObservation =
+            MemoryObservation(
+                sampledAtNs = ts,
+                residentBytes = rss,
+                proportionalBytes = null,
+                peakResidentBytes = null,
+                swapBytes = null,
+                totalBytes = null,
+                availableBytes = null,
+                residentSource = ResidentMemorySource.WINDOWS_PROCESS_MEMORY,
+                detail = MemoryDetail.BASIC,
+            )
+
+        val cal = AllocWarden.calibrateMemory(
+            run = CalibrationRun(
+                baseline = winRss(10L, 100L),
+                loading = listOf(winRss(20L, 250L)),
+                resident = winRss(30L, 200L),
+                working = listOf(winRss(40L, 230L)),
+            ),
+            options = CalibrationOptions(metric = CalibrationMetric.RSS, safetyMarginPercent = 0),
+        )
+        assertEquals(CalibrationError.OK, cal.error)
+        assertEquals(MemoryEstimate(100L, 50L, 30L), cal.recommended)
+    }
+
+    @Test
+    fun pressureControllerLifecycleAndStatelessHysteresisGuard() {
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            AllocWarden.createMemoryProbe().use { probe ->
+                // H1: stateless manager.refreshPressure must reject hysteresisBytes > 0.
+                assertFailsWith<IllegalArgumentException> {
+                    manager.refreshPressure(
+                        probe,
+                        PressureOptions(hysteresisBytes = 1024L * 1024),
+                    )
+                }
+
+                // Closed controller is idempotent on close() and rejects subsequent calls.
+                val controller = AllocWarden.createPressureController(
+                    PressureOptions(hysteresisBytes = 512L * 1024),
+                )
+                assertFalse(controller.isClosed)
+                controller.close()
+                controller.close()
+                assertTrue(controller.isClosed)
+                assertFailsWith<IllegalStateException> { controller.lastPressure() }
+                assertFailsWith<IllegalStateException> { controller.refresh(manager, probe) }
+            }
+        }
+
+        // Closed manager or closed probe passed to live controller must throw IllegalStateException.
+        AllocWarden.createPressureController().use { controller ->
+            val closedManager = AllocWarden.createManager(8L * 1024 * 1024)
+            closedManager.close()
+            AllocWarden.createMemoryProbe().use { liveProbe ->
+                assertFailsWith<IllegalStateException> {
+                    controller.refresh(closedManager, liveProbe)
+                }
+            }
+
+            AllocWarden.createManager(8L * 1024 * 1024).use { liveManager ->
+                val closedProbe = AllocWarden.createMemoryProbe()
+                closedProbe.close()
+                assertFailsWith<IllegalStateException> {
+                    controller.refresh(liveManager, closedProbe)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun concurrentRegisterUnregisterAcquireAndSetEstimateIsThreadSafe() {
+        val resourceCount = 6
+        val threadCount = 6
+        val iterations = 80
+        val liveCount = AtomicInteger(0)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+        AllocWarden.createManager(256L * 1024, EvictionPolicy.LRU).use { manager ->
+            for (i in 0 until resourceCount) {
+                manager.register(
+                    id = "res-$i",
+                    estimate = MemoryEstimate(residentBytes = 32L * 1024, workingExtraBytes = 8L * 1024),
+                    load = {
+                        liveCount.incrementAndGet()
+                        DummyModel("res-$i")
+                    },
+                    destroy = { liveCount.decrementAndGet() },
+                )
+            }
+
+            val start = CountDownLatch(1)
+            val workers = (0 until threadCount).map { workerIdx ->
+                thread(name = "jni-dyn-$workerIdx") {
+                    start.await(5, TimeUnit.SECONDS)
+                    try {
+                        for (iter in 0 until iterations) {
+                            val id = "res-${(workerIdx + iter) % resourceCount}"
+                            when (iter % 4) {
+                                0, 1 -> {
+                                    try {
+                                        manager.useLease<DummyModel, Unit>(id) { model ->
+                                            assertEquals(id, model.name)
+                                        }
+                                    } catch (e: AllocWardenException) {
+                                        assertTrue(
+                                            e.status == AllocWardenStatus.BUSY ||
+                                                e.status == AllocWardenStatus.BUDGET_EXCEEDED ||
+                                                e.status == AllocWardenStatus.UNKNOWN_RESOURCE,
+                                            "Unexpected acquire status: ${e.status}",
+                                        )
+                                    }
+                                }
+                                2 -> {
+                                    runCatching { manager.unload(id) }
+                                    val unregistered = try {
+                                        manager.unregister(id)
+                                        true
+                                    } catch (e: AllocWardenException) {
+                                        assertTrue(
+                                            e.status == AllocWardenStatus.BUSY ||
+                                                e.status == AllocWardenStatus.UNKNOWN_RESOURCE,
+                                            "Unexpected unregister status: ${e.status}",
+                                        )
+                                        false
+                                    }
+                                    if (unregistered) {
+                                        try {
+                                            manager.register(
+                                                id = id,
+                                                estimate = MemoryEstimate(
+                                                    residentBytes = 24L * 1024,
+                                                    workingExtraBytes = 8L * 1024,
+                                                ),
+                                                load = {
+                                                    liveCount.incrementAndGet()
+                                                    DummyModel(id)
+                                                },
+                                                destroy = { liveCount.decrementAndGet() },
+                                            )
+                                        } catch (e: AllocWardenException) {
+                                            assertEquals(AllocWardenStatus.ALREADY_REGISTERED, e.status)
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    runCatching { manager.unload(id) }
+                                    try {
+                                        manager.setEstimate(
+                                            id,
+                                            MemoryEstimate(
+                                                residentBytes = (16L + (iter % 3) * 8L) * 1024,
+                                                workingExtraBytes = 8L * 1024,
+                                            ),
+                                        )
+                                    } catch (e: AllocWardenException) {
+                                        assertTrue(
+                                            e.status == AllocWardenStatus.BUSY ||
+                                                e.status == AllocWardenStatus.UNKNOWN_RESOURCE,
+                                            "Unexpected setEstimate status: ${e.status}",
+                                        )
+                                    }
+                                    val stats = manager.stats()
+                                    assertEquals(
+                                        stats.loadsSucceeded + stats.loadsFailed,
+                                        stats.acquireMisses,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        errors.add(t)
+                    }
+                }
+            }
+
+            start.countDown()
+            workers.forEach { it.join(15_000) }
+            assertTrue(errors.isEmpty(), "Concurrent JNI errors: $errors")
+            manager.trimIdle()
+        }
+        assertEquals(0, liveCount.get(), "All loaded JNI resources must be destroyed")
+    }
 }

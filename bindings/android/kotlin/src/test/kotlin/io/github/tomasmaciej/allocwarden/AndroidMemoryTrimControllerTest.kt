@@ -273,6 +273,57 @@ class AndroidMemoryTrimControllerTest {
                     val report = trimCtrl.onTrimMemory(TrimMemoryLevel.RUNNING_MODERATE.androidLevel)
                     val pressureResult = assertNotNull(report.pressureResult)
                     assertEquals(pressureResult.pressure, pressureCtrl.lastPressure())
+
+                    // UI_HIDDEN (onAppBackgrounded) also delegates to pressureController.
+                    val bgReport = trimCtrl.onAppBackgrounded()
+                    val bgPressure = assertNotNull(bgReport.pressureResult)
+                    assertEquals(bgPressure.pressure, pressureCtrl.lastPressure())
+                }
+
+                // M1: pressureController != null with probe == null must fail fast.
+                AllocWarden.createPressureController().use { pressureCtrl ->
+                    assertFailsWith<IllegalArgumentException> {
+                        AndroidMemoryTrimController(
+                            manager = manager,
+                            probe = null,
+                            policy = TrimMemoryPolicy(),
+                            pressureController = pressureCtrl,
+                        )
+                    }
+                }
+
+                // Precedence: pressureController.options.trimOnCritical = false overrides
+                // policy.pressureOptions.trimOnCritical = true so trimIdle() still runs.
+                manager.register(
+                    id = "idle-res",
+                    estimate = MemoryEstimate(residentBytes = 1024L * 1024),
+                    load = { ByteArray(64) },
+                    destroy = {},
+                )
+                manager.useLease<ByteArray, Unit>("idle-res") {}
+                assertEquals(ResourceState.READY, manager.state("idle-res"))
+
+                val noTrimOpts = PressureOptions(
+                    safetyReserveBytes = Long.MAX_VALUE,
+                    lowHeadroomBytes = 0L,
+                    maxSampleAgeMs = 5_000,
+                    trimOnCritical = false,
+                    hysteresisBytes = 512L * 1024,
+                )
+                AllocWarden.createPressureController(noTrimOpts).use { noTrimCtrl ->
+                    val trimCtrl = AndroidMemoryTrimController(
+                        manager = manager,
+                        probe = probe,
+                        policy = TrimMemoryPolicy(
+                            pressureOptions = PressureOptions(trimOnCritical = true),
+                        ),
+                        pressureController = noTrimCtrl,
+                    )
+                    val report = trimCtrl.onTrimMemory(TrimMemoryLevel.RUNNING_LOW.androidLevel)
+                    val pr = assertNotNull(report.pressureResult)
+                    assertEquals(0L, pr.evictedCount)
+                    assertEquals(1L, report.idleEvictedCount)
+                    assertEquals(ResourceState.UNLOADED, manager.state("idle-res"))
                 }
             }
         }

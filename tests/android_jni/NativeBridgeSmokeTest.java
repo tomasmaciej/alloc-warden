@@ -362,6 +362,38 @@ public final class NativeBridgeSmokeTest {
                       "get refreshed last pressure");
         require(lastPressure[0] == pressure[0], "last pressure must reflect applied refresh");
         NativeBridge.nativeDestroyPressureController(controllerHandle[0]);
+        NativeBridge.nativeDestroyPressureController(0L);
+
+        // Negative JNI boundary tests for v0.2.0 methods
+        require(NativeBridge.nativeGetManagerStats(managerHandle[0], new long[MANAGER_STATS_FIELDS - 1])
+                        == AW_INVALID_ARGUMENT,
+                "undersized manager stats array must be rejected");
+        require(NativeBridge.nativeGetSchedulerStats(
+                        schedulerHandle[0], new long[SCHEDULER_STATS_FIELDS - 1])
+                        == AW_INVALID_ARGUMENT,
+                "undersized scheduler stats array must be rejected");
+        require(NativeBridge.nativeCreatePressureController(
+                        0L, 0L, -1L, 5000, false, new long[1])
+                        == AW_INVALID_ARGUMENT,
+                "negative hysteresis must be rejected");
+        require(NativeBridge.nativeCreatePressureController(
+                        0L, 0L, 0L, 0, false, new long[1])
+                        == AW_INVALID_ARGUMENT,
+                "non-positive maxSampleAgeMs must be rejected");
+        require(NativeBridge.nativeCreatePressureController(
+                        0L, 0L, 0L, 5000, false, new long[0])
+                        == AW_INVALID_ARGUMENT,
+                "undersized controller outHandle must be rejected");
+        require(NativeBridge.nativePressureControllerLastPressure(0L, lastPressure)
+                        == AW_INVALID_ARGUMENT,
+                "null controller handle must be rejected in lastPressure");
+        require(NativeBridge.nativePressureControllerLastPressure(controllerHandle[0], new int[0])
+                        == AW_INVALID_ARGUMENT,
+                "undersized outPressure must be rejected");
+        require(NativeBridge.nativePressureControllerRefresh(
+                        0L, managerHandle[0], probeHandle[0], pressure)
+                        == AW_INVALID_ARGUMENT,
+                "null controller handle must be rejected in refresh");
 
         long[] evicted = new long[1];
         requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], evicted), "trim idle");
