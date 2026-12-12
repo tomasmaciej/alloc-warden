@@ -32,6 +32,25 @@ object AllocWarden {
         return MemoryProbe(handle)
     }
 
+    fun createPressureController(
+        options: PressureOptions = PressureOptions(),
+    ): MemoryPressureController {
+        val out = LongArray(1)
+        val status = NativeBridge.nativeCreatePressureController(
+            safetyReserve = options.safetyReserveBytes,
+            lowHeadroom = options.lowHeadroomBytes,
+            hysteresis = options.hysteresisBytes,
+            maxSampleAgeMs = options.maxSampleAgeMs,
+            trimOnCritical = options.trimOnCritical,
+            outHandle = out,
+        )
+        checkStatus(status, "createPressureController")
+        val handle = NativeHandle(out[0], "MemoryPressureController") { raw ->
+            NativeBridge.nativeDestroyPressureController(raw)
+        }
+        return MemoryPressureController(handle, options)
+    }
+
     fun calibrateMemory(
         run: CalibrationRun,
         floor: MemoryEstimate = MemoryEstimate(0L),

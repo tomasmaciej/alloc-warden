@@ -250,6 +250,15 @@ class TaskScheduler internal constructor(
         checkStatus(status, "schedulerRequestStop")
     }
 
+    fun stats(): TaskSchedulerStats {
+        val out = LongArray(NativeDecoders.SCHEDULER_STATS_FIELDS)
+        val status = handle.use { schedulerHandle ->
+            NativeBridge.nativeGetSchedulerStats(schedulerHandle, out)
+        }
+        checkStatus(status, "getSchedulerStats")
+        return NativeDecoders.decodeSchedulerStats(out)
+    }
+
     override fun close() {
         handle.close()
     }

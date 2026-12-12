@@ -8,7 +8,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class NativeBridgeSmokeTest {
     private static final int AW_OK = 0;
     private static final int AW_INVALID_ARGUMENT = 1;
+    private static final int AW_UNKNOWN_RESOURCE = 2;
+    private static final int AW_BUSY = 3;
     private static final int AW_ALREADY_REGISTERED = 7;
+    private static final int AW_PRESSURE_UNKNOWN = 0;
     private static final int AW_EVICTION_LRU = 1;
     private static final int AW_RESOURCE_UNLOADED = 0;
     private static final int AW_RESOURCE_READY = 1;
@@ -24,6 +27,8 @@ public final class NativeBridgeSmokeTest {
     private static final int OBSERVATION_FIELDS = 15;
     private static final int PRESSURE_RESULT_FIELDS = 22;
     private static final int CALIBRATION_RESULT_FIELDS = 9;
+    private static final int MANAGER_STATS_FIELDS = 11;
+    private static final int SCHEDULER_STATS_FIELDS = 13;
 
     private NativeBridgeSmokeTest() {}
 
@@ -244,6 +249,15 @@ public final class NativeBridgeSmokeTest {
                       "get raised estimate");
         require(estimate[0] == 2L * 1024 * 1024, "raised estimate was not applied");
 
+        requireStatus(NativeBridge.nativeSetResourceEstimate(
+                          managerHandle[0], "model-a", 1536L * 1024, 128L * 1024, 64L * 1024),
+                      "set resource estimate");
+        requireStatus(NativeBridge.nativeGetResourceEstimate(managerHandle[0], "model-a", estimate),
+                      "get set estimate");
+        require(estimate[0] == 1536L * 1024 && estimate[1] == 128L * 1024
+                        && estimate[2] == 64L * 1024,
+                "set estimate was not applied");
+
         long[] leaseHandle = new long[1];
         requireStatus(NativeBridge.nativeAcquireResource(managerHandle[0], "model-a", leaseHandle),
                       "acquire resource");
@@ -301,9 +315,53 @@ public final class NativeBridgeSmokeTest {
         require(cancellable.observedStop.get(), "running task must observe stop callback");
         NativeBridge.nativeDestroyTask(cancelTaskHandle[0]);
 
+        require(NativeBridge.nativeUnregisterResource(managerHandle[0], "model-a") == AW_BUSY,
+                "loaded resource must reject unregister");
         requireStatus(NativeBridge.nativeUnloadResource(managerHandle[0], "model-a"),
                       "unload resource");
         require(adapter.destroys.get() == 1, "unloaded resource must be destroyed once");
+        requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "model-a"),
+                      "unregister unloaded resource");
+        require(NativeBridge.nativeUnregisterResource(managerHandle[0], "model-a")
+                        == AW_UNKNOWN_RESOURCE,
+                "second unregister must return UNKNOWN_RESOURCE");
+
+        // Manager & scheduler stats over JNI
+        long[] managerStats = new long[MANAGER_STATS_FIELDS];
+        requireStatus(NativeBridge.nativeGetManagerStats(managerHandle[0], managerStats),
+                      "get manager stats");
+        require(managerStats[1] == 1 && managerStats[2] == 1,
+                "manager stats should report 1 miss / 1 load");
+        require(managerStats[0] >= 2, "manager stats should report warm acquire hits");
+        require(managerStats[5] == 1, "manager stats should report 1 manual eviction");
+
+        long[] schedulerStats = new long[SCHEDULER_STATS_FIELDS];
+        requireStatus(NativeBridge.nativeGetSchedulerStats(schedulerHandle[0], schedulerStats),
+                      "get scheduler stats");
+        require(schedulerStats[0] == 2 && schedulerStats[1] == 2 && schedulerStats[2] == 1
+                        && schedulerStats[3] == 1,
+                "unexpected scheduler stats counters");
+
+        // Stateful pressure controller over JNI
+        long[] controllerHandle = new long[1];
+        requireStatus(NativeBridge.nativeCreatePressureController(
+                          1024L * 1024, 1024L * 1024, 512L * 1024, 5000, false, controllerHandle),
+                      "create pressure controller");
+        require(controllerHandle[0] != 0, "pressure controller handle is null");
+        int[] lastPressure = new int[] {99};
+        requireStatus(NativeBridge.nativePressureControllerLastPressure(
+                          controllerHandle[0], lastPressure),
+                      "get initial last pressure");
+        require(lastPressure[0] == AW_PRESSURE_UNKNOWN, "initial last pressure must be UNKNOWN");
+        requireStatus(NativeBridge.nativePressureControllerRefresh(
+                          controllerHandle[0], managerHandle[0], probeHandle[0], pressure),
+                      "refresh stateful pressure controller");
+        require(pressure[0] >= 0 && pressure[0] <= 3, "invalid controller pressure classification");
+        requireStatus(NativeBridge.nativePressureControllerLastPressure(
+                          controllerHandle[0], lastPressure),
+                      "get refreshed last pressure");
+        require(lastPressure[0] == pressure[0], "last pressure must reflect applied refresh");
+        NativeBridge.nativeDestroyPressureController(controllerHandle[0]);
 
         long[] evicted = new long[1];
         requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], evicted), "trim idle");

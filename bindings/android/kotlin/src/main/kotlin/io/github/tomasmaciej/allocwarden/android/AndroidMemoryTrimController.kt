@@ -3,6 +3,7 @@ package io.github.tomasmaciej.allocwarden.android
 import io.github.tomasmaciej.allocwarden.AllocWardenException
 import io.github.tomasmaciej.allocwarden.AllocWardenStatus
 import io.github.tomasmaciej.allocwarden.MemoryPressure
+import io.github.tomasmaciej.allocwarden.MemoryPressureController
 import io.github.tomasmaciej.allocwarden.MemoryProbe
 import io.github.tomasmaciej.allocwarden.PressureOptions
 import io.github.tomasmaciej.allocwarden.PressureResult
@@ -52,7 +53,16 @@ class AndroidMemoryTrimController(
     private val manager: ResourceManager,
     private val probe: MemoryProbe? = null,
     private val policy: TrimMemoryPolicy = TrimMemoryPolicy(),
+    private val pressureController: MemoryPressureController? = null,
 ) {
+    init {
+        if (pressureController == null && probe != null) {
+            require(policy.pressureOptions.hysteresisBytes == 0L) {
+                "Pass a MemoryPressureController when policy.pressureOptions.hysteresisBytes > 0"
+            }
+        }
+    }
+
     private val stateLock = Any()
     private var foregroundBudgetBytes: Long? = null
     private var isBackgrounded: Boolean = false
@@ -68,15 +78,17 @@ class AndroidMemoryTrimController(
             policy.refreshPressureFromLevel != null &&
             level >= policy.refreshPressureFromLevel.androidLevel
         ) {
-            manager.refreshPressure(activeProbe, policy.pressureOptions)
+            refreshPressureWithPolicy(activeProbe)
         } else {
             null
         }
 
+        val effectiveTrimOnCritical =
+            pressureController?.options?.trimOnCritical ?: policy.pressureOptions.trimOnCritical
         val alreadyTrimmedByPressure = pressureResult != null &&
             pressureResult.applied &&
             pressureResult.pressure == MemoryPressure.CRITICAL &&
-            policy.pressureOptions.trimOnCritical
+            effectiveTrimOnCritical
 
         val shouldTrim = policy.trimIdleFromLevel != null &&
             level >= policy.trimIdleFromLevel.androidLevel &&
@@ -142,15 +154,17 @@ class AndroidMemoryTrimController(
             policy.refreshPressureFromLevel != null &&
             rawLevel >= policy.refreshPressureFromLevel.androidLevel
         ) {
-            manager.refreshPressure(activeProbe, policy.pressureOptions)
+            refreshPressureWithPolicy(activeProbe)
         } else {
             null
         }
 
+        val effectiveTrimOnCritical =
+            pressureController?.options?.trimOnCritical ?: policy.pressureOptions.trimOnCritical
         val alreadyTrimmedByPressure = pressureResult != null &&
             pressureResult.applied &&
             pressureResult.pressure == MemoryPressure.CRITICAL &&
-            policy.pressureOptions.trimOnCritical
+            effectiveTrimOnCritical
 
         val idleEvicted = if (policy.trimOnUiHidden && !alreadyTrimmedByPressure) {
             manager.trimIdle()
@@ -168,6 +182,10 @@ class AndroidMemoryTrimController(
             budgetAdjusted = budgetAdjusted,
         )
     }
+
+    private fun refreshPressureWithPolicy(activeProbe: MemoryProbe): PressureResult =
+        pressureController?.refresh(manager, activeProbe)
+            ?: manager.refreshPressure(activeProbe, policy.pressureOptions)
 
     private fun applyBackgroundBudgetIfConfigured(): Boolean {
         val targetBudget = policy.backgroundBudgetBytes ?: return false

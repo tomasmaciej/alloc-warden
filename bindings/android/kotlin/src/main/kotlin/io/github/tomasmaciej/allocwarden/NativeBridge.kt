@@ -43,6 +43,33 @@ internal object NativeBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeCreatePressureController(
+        safetyReserve: Long,
+        lowHeadroom: Long,
+        hysteresis: Long,
+        maxSampleAgeMs: Int,
+        trimOnCritical: Boolean,
+        outHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroyPressureController(controllerHandle: Long)
+
+    @JvmStatic
+    external fun nativePressureControllerLastPressure(
+        controllerHandle: Long,
+        outPressure: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativePressureControllerRefresh(
+        controllerHandle: Long,
+        managerHandle: Long,
+        probeHandle: Long,
+        outResult: LongArray,
+    ): Int
+
+    @JvmStatic
     external fun nativeGetMemory(
         managerHandle: Long,
         outSnapshot: LongArray,
@@ -68,6 +95,12 @@ internal object NativeBridge {
         initializationExtraBytes: Long,
         workingExtraBytes: Long,
         lifecycleAdapter: Any,
+    ): Int
+
+    @JvmStatic
+    external fun nativeUnregisterResource(
+        managerHandle: Long,
+        id: String,
     ): Int
 
     @JvmStatic
@@ -116,6 +149,21 @@ internal object NativeBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeSetResourceEstimate(
+        managerHandle: Long,
+        id: String,
+        residentBytes: Long,
+        initializationExtraBytes: Long,
+        workingExtraBytes: Long,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetManagerStats(
+        managerHandle: Long,
+        outStats: LongArray,
+    ): Int
+
+    @JvmStatic
     external fun nativeGetAdmission(
         managerHandle: Long,
         outSnapshot: LongArray,
@@ -143,6 +191,12 @@ internal object NativeBridge {
 
     @JvmStatic
     external fun nativeSchedulerRequestStop(schedulerHandle: Long): Int
+
+    @JvmStatic
+    external fun nativeGetSchedulerStats(
+        schedulerHandle: Long,
+        outStats: LongArray,
+    ): Int
 
     @JvmStatic
     external fun nativeSchedulerSubmit(

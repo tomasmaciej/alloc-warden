@@ -378,4 +378,51 @@ class TaskSchedulerCoroutineTest {
             task.close()
         }
     }
+
+    @Test
+    fun schedulerStatsTracksDispatchedOutcomesAndQueueWait() = runBlocking {
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("stats") },
+                destroy = {},
+            )
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 4))
+                .use { scheduler ->
+                    val ok = scheduler.execute<FakeEngine, String>("llm") { engine, _ ->
+                        engine.tag
+                    }
+                    assertTrue(ok is TaskOutcome.Completed)
+
+                    val missing = scheduler.execute<FakeEngine, String>("missing") { engine, _ ->
+                        engine.tag
+                    }
+                    assertTrue(missing is TaskOutcome.ResourceUnavailable)
+
+                    val failed = scheduler.execute<FakeEngine, String>("llm") { _, _ ->
+                        error("task boom")
+                    }
+                    assertTrue(failed is TaskOutcome.Failed)
+
+                    scheduler.requestStop()
+                    val stopped = scheduler.execute<FakeEngine, String>("llm") { engine, _ ->
+                        engine.tag
+                    }
+                    assertTrue(stopped is TaskOutcome.Stopped)
+
+                    val stats = scheduler.stats()
+                    assertEquals(4L, stats.submitted)
+                    assertEquals(3L, stats.dispatched)
+                    assertEquals(1L, stats.completed)
+                    assertEquals(1L, stats.resourceUnavailable)
+                    assertEquals(1L, stats.failed)
+                    assertEquals(1L, stats.stopped)
+                    assertEquals(0L, stats.cancelled)
+                    assertEquals(0L, stats.pendingCurrent)
+                    assertEquals(0L, stats.runningCurrent)
+                    assertTrue(stats.totalQueueWaitNs >= stats.maxQueueWaitNs)
+                }
+        }
+    }
 }
