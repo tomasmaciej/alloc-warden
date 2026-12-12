@@ -226,16 +226,24 @@ aw_admission_snapshot to_c(aw::AdmissionSnapshot value) {
     return {to_c(value.remaining), value.revision};
 }
 aw_manager_stats to_c(const aw::ResourceManagerStats& value) {
-    return {value.acquire_hits,       value.acquire_misses,     value.loads_succeeded,
-            value.loads_failed,       value.evictions_lru,      value.evictions_manual,
-            value.evictions_trim,     value.rejections_busy,    value.rejections_budget,
+    return {value.acquire_hits,        value.acquire_misses,    value.loads_succeeded,
+            value.loads_failed,        value.evictions_lru,     value.evictions_manual,
+            value.evictions_trim,      value.rejections_busy,   value.rejections_budget,
             value.rejections_pressure, value.rejections_unknown};
 }
 aw_scheduler_stats to_c(const aw::TaskSchedulerStats& value) {
-    return {value.submitted,           value.completed,        value.cancelled,
-            value.failed,              value.resource_unavailable, value.queue_full,
-            value.stopped,             value.pending_current,  value.running_current,
-            value.pending_peak,        value.total_queue_wait_ns, value.max_queue_wait_ns};
+    return {value.submitted,
+            value.completed,
+            value.cancelled,
+            value.failed,
+            value.resource_unavailable,
+            value.queue_full,
+            value.stopped,
+            value.pending_current,
+            value.running_current,
+            value.pending_peak,
+            value.total_queue_wait_ns,
+            value.max_queue_wait_ns};
 }
 
 int64_t steady_time_point_to_ns(std::chrono::steady_clock::time_point tp) {
