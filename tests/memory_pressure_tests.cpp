@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <functional>
 #include <iostream>
@@ -475,6 +476,52 @@ void pressure_hysteresis_edge_cases() {
     CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == max_bytes - 20);
 }
 
+void pressure_hysteresis_concurrent_refresh() {
+    struct AlternatingProbe final : MemoryProbe {
+        mutable std::atomic<std::uint64_t> seq{0};
+        MemoryObservation sample(MemoryDetail detail) const override {
+            static constexpr std::array<Bytes, 4> kValues = {15, 25, 45, 80};
+            const auto n = seq.fetch_add(1, std::memory_order_relaxed);
+            MemoryObservation obs;
+            obs.detail = detail;
+            obs.device.total = 1000;
+            obs.device.available = kValues[n % kValues.size()];
+            obs.sampled_at = std::chrono::steady_clock::now();
+            return obs;
+        }
+    };
+
+    ResourceManager manager(1000);
+    AlternatingProbe probe;
+    MemoryPressureController control({.safety_reserve = 20,
+                                      .low_headroom = 30,
+                                      .max_sample_age = 5000ms,
+                                      .trim_on_critical = false,
+                                      .hysteresis = 10});
+
+    std::atomic<int> applied_count{0};
+    std::latch start(4);
+    std::vector<std::jthread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int i = 0; i < 60; ++i) {
+                const auto r = control.refresh(manager, probe);
+                if (r.applied) {
+                    applied_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                const auto lp = control.last_pressure();
+                CHECK(lp == MemoryPressure::Unknown || lp == MemoryPressure::Normal ||
+                      lp == MemoryPressure::Low || lp == MemoryPressure::Critical);
+            }
+        });
+    }
+    workers.clear();
+    CHECK(applied_count.load() > 0);
+    CHECK(control.last_pressure() != MemoryPressure::Unknown);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -494,6 +541,7 @@ int main(int argc, char** argv) {
         {"pressure_extreme_timestamp", pressure_extreme_timestamp},
         {"pressure_hysteresis_transitions", pressure_hysteresis_transitions},
         {"pressure_hysteresis_edge_cases", pressure_hysteresis_edge_cases},
+        {"pressure_hysteresis_concurrent_refresh", pressure_hysteresis_concurrent_refresh},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

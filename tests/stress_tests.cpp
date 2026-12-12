@@ -675,7 +675,7 @@ void stress_unregister_set_estimate_contention() {
             std::uniform_int_distribution<Bytes> cost_pick(24, 96);
             start_gate.arrive_and_wait();
             int step = 0;
-            while (!done.load(std::memory_order_acquire)) {
+            while (!done.load(std::memory_order_acquire) || step < 32) {
                 const int idx = pick(rng);
                 const auto& id = ids[static_cast<std::size_t>(idx)];
                 const auto tag = static_cast<std::uint64_t>(idx + 1);
@@ -795,8 +795,12 @@ void stress_hysteresis_and_stats_contention() {
                                       ss.pending_current + ss.running_current);
             CHECK(ss.pending_peak >= ss.pending_current);
             CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
+            CHECK(ss.dispatched <= ss.submitted);
+            const auto lp = controller.last_pressure();
+            CHECK(lp == MemoryPressure::Unknown || lp == MemoryPressure::Normal ||
+                  lp == MemoryPressure::Low || lp == MemoryPressure::Critical);
             const auto ms = manager->stats();
-            CHECK(ms.acquire_misses == ms.loads_succeeded);
+            CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
             std::this_thread::yield();
         }
     });
@@ -818,8 +822,11 @@ void stress_hysteresis_and_stats_contention() {
                               ss.queue_full + ss.stopped);
     CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
 
+    CHECK(ss.dispatched >= ss.completed + ss.failed + ss.resource_unavailable);
+    CHECK(ss.dispatched <= ss.submitted);
+
     const auto ms = manager->stats();
-    CHECK(ms.acquire_misses == ms.loads_succeeded);
+    CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
     CHECK(ms.acquire_hits + ms.acquire_misses + ms.rejections_pressure + ms.rejections_budget +
               ms.rejections_busy + ms.rejections_unknown + ms.loads_failed >
           0);

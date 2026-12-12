@@ -33,6 +33,7 @@ struct SchedulerOptions {
 // Queue wait times measure enqueue-to-dispatch latency for tasks picked up by a worker.
 struct TaskSchedulerStats {
     std::uint64_t submitted = 0;
+    std::uint64_t dispatched = 0;
     std::uint64_t completed = 0;
     std::uint64_t cancelled = 0;
     std::uint64_t failed = 0;

@@ -701,6 +701,34 @@ void set_estimate() {
     CHECK(manager.admission().remaining == 5);
 }
 
+void set_estimate_transitions() {
+    std::latch loading(1), loaded(1), unloading(1), unloaded(1);
+    ResourceManager manager(100);
+    CHECK(manager.register_resource({"a", {30, 10, 5}, [&] {
+                                         loading.count_down();
+                                         loaded.wait();
+                                         return std::make_unique<SlowDestructor>(unloading,
+                                                                                 unloaded);
+                                     }}));
+    ResourceManager::AcquireResult res{AcquireError::Busy, {}};
+    std::jthread loader([&] { res = manager.acquire("a"); });
+    loading.wait();
+    const auto during_load = manager.try_set_memory_estimate("a", {20, 0, 0});
+    loaded.count_down();
+    loader.join();
+    CHECK(res && during_load == EstimateUpdateError::Busy);
+    res.lease.reset();
+
+    bool did_unload = false;
+    std::jthread evictor([&] { did_unload = manager.unload("a"); });
+    unloading.wait();
+    const auto during_unload = manager.try_set_memory_estimate("a", {20, 0, 0});
+    unloaded.count_down();
+    evictor.join();
+    CHECK(did_unload && during_unload == EstimateUpdateError::Busy);
+    CHECK(manager.try_set_memory_estimate("a", {20, 0, 0}) == EstimateUpdateError::None);
+}
+
 void manager_stats() {
     int live = 0, loads = 0;
     ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
@@ -715,6 +743,9 @@ void manager_stats() {
     CHECK(manager.register_resource(fake("huge", {150, 0, 0}, live, loads)));
     CHECK(manager.register_resource(
         {"bad", {20, 0, 0}, []() -> std::unique_ptr<Resource> { return nullptr; }}));
+    CHECK(manager.register_resource({"bad_throw", {20, 0, 0}, []() -> std::unique_ptr<Resource> {
+                                         throw std::runtime_error("factory failed");
+                                     }}));
 
     // Unknown rejection
     CHECK(manager.acquire("missing").error == AcquireError::UnknownResource);
@@ -730,8 +761,9 @@ void manager_stats() {
     }
     // Budget rejection (huge never fits)
     CHECK(manager.acquire("huge").error == AcquireError::BudgetExceeded);
-    // Load failure
+    // Load failures: both nullptr return and throwing factory increment misses and loads_failed.
     CHECK(manager.acquire("bad").error == AcquireError::LoadFailed);
+    CHECK(manager.acquire("bad_throw").error == AcquireError::LoadFailed);
     // LRU eviction: acquiring "b" evicts idle "a"
     {
         auto lease = manager.acquire("b");
@@ -750,9 +782,9 @@ void manager_stats() {
 
     s = manager.stats();
     CHECK(s.acquire_hits == 1);
-    CHECK(s.acquire_misses == 3);
     CHECK(s.loads_succeeded == 3);
-    CHECK(s.loads_failed == 1);
+    CHECK(s.loads_failed == 2);
+    CHECK(s.acquire_misses == s.loads_succeeded + s.loads_failed);
     CHECK(s.evictions_lru == 1);
     CHECK(s.evictions_manual == 1);
     CHECK(s.evictions_trim == 1);
@@ -793,6 +825,7 @@ int main(int argc, char** argv) {
         {"unregister_transitions", unregister_transitions},
         {"unregister_during_eviction", unregister_during_eviction},
         {"set_estimate", set_estimate},
+        {"set_estimate_transitions", set_estimate_transitions},
         {"manager_stats", manager_stats}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

@@ -235,20 +235,24 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
     TaskStatus rejected = TaskStatus::Completed;
     {
         std::lock_guard lock(state_->mutex);
-        ++state_->stats.submitted;
         if (state_->closing) {
             rejected = TaskStatus::Stopped;
+            ++state_->stats.submitted;
             ++state_->stats.stopped;
         } else if (state_->pending_count >= state_->options.max_pending_tasks) {
             rejected = TaskStatus::QueueFull;
+            ++state_->stats.submitted;
             ++state_->stats.queue_full;
         } else {
             auto& queue = state_->pending[priority_index(priority)];
-            job->enqueued_at = std::chrono::steady_clock::now();
+            const auto enqueued_at = std::chrono::steady_clock::now();
+            // Allocate the list node before mutating counters so bad_alloc preserves invariants.
             queue.push_back(job);
+            job->enqueued_at = enqueued_at;
             job->queue_pos = std::prev(queue.end());
             job->in_queue = true;
             ++state_->pending_count;
+            ++state_->stats.submitted;
             state_->stats.pending_peak = std::max(
                 state_->stats.pending_peak, static_cast<std::uint64_t>(state_->pending_count));
         }
@@ -339,6 +343,8 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 return;
             }
             job = *next.it;
+            // Perform potentially allocating hash insert before mutating stats or queue state.
+            state->busy_resources.insert(job->resource_id);
             const auto wait_ns = elapsed_ns(job->enqueued_at, std::chrono::steady_clock::now());
             if (wait_ns >
                 std::numeric_limits<std::uint64_t>::max() - state->stats.total_queue_wait_ns) {
@@ -347,7 +353,7 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 state->stats.total_queue_wait_ns += wait_ns;
             }
             state->stats.max_queue_wait_ns = std::max(state->stats.max_queue_wait_ns, wait_ns);
-            state->busy_resources.insert(job->resource_id);
+            ++state->stats.dispatched;
             state->running.splice(state->running.end(), state->pending[next.priority], next.it);
             --state->pending_count;
             job->queue_pos = next.it;
