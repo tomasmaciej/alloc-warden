@@ -718,6 +718,117 @@ void stress_unregister_set_estimate_contention() {
     CHECK(estimates_updated.load(std::memory_order_relaxed) > 0);
 }
 
+void stress_hysteresis_and_stats_contention() {
+    struct HysteresisProbe final : MemoryProbe {
+        mutable std::atomic<std::uint64_t> step{0};
+        MemoryObservation sample(MemoryDetail detail) const override {
+            static constexpr std::array<Bytes, 6> kAvail = {500, 180, 210, 260, 400, 600};
+            const auto idx = step.fetch_add(1, std::memory_order_relaxed) % kAvail.size();
+            MemoryObservation obs;
+            obs.detail = detail;
+            obs.device.total = 4096;
+            obs.device.available = kAvail[idx];
+            obs.sampled_at = std::chrono::steady_clock::now();
+            return obs;
+        }
+    };
+
+    constexpr int kResources = 6;
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 120;
+    constexpr int kTotal = kProducers * kPerProducer;
+
+    std::atomic<int> live{0};
+    std::atomic<bool> done{false};
+    auto manager = std::make_shared<ResourceManager>(320, EvictionPolicy::LeastRecentlyUsed);
+    for (int i = 0; i < kResources; ++i) {
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager->register_resource({"h" + std::to_string(i), {64, 16, 16}, [&live, tag] {
+                                              return std::make_unique<TrackedResource>(live, tag);
+                                          }}));
+    }
+
+    HysteresisProbe probe;
+    MemoryPressureController controller({
+        .safety_reserve = 200,
+        .low_headroom = 128,
+        .max_sample_age = std::chrono::milliseconds(5000),
+        .trim_on_critical = true,
+        .hysteresis = 48,
+    });
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4, .max_pending_tasks = 64});
+
+    std::latch start_gate(kProducers + 2);
+    std::vector<std::vector<TaskScheduler::TaskHandle>> batches(kProducers);
+    std::vector<std::jthread> producers;
+    producers.reserve(kProducers);
+    for (int p = 0; p < kProducers; ++p) {
+        batches[static_cast<std::size_t>(p)].reserve(kPerProducer);
+        producers.emplace_back([&, p] {
+            auto& out = batches[static_cast<std::size_t>(p)];
+            start_gate.arrive_and_wait();
+            for (int i = 0; i < kPerProducer; ++i) {
+                const auto id = "h" + std::to_string((p + i) % kResources);
+                auto h = scheduler.submit(id, [](Resource&, std::stop_token) {});
+                if ((i % 9) == 0) {
+                    (void)h.cancel();
+                }
+                out.push_back(std::move(h));
+            }
+        });
+    }
+
+    std::jthread refresher([&] {
+        start_gate.arrive_and_wait();
+        while (!done.load(std::memory_order_acquire)) {
+            (void)controller.refresh(*manager, probe);
+            std::this_thread::yield();
+        }
+    });
+
+    std::jthread observer([&] {
+        start_gate.arrive_and_wait();
+        while (!done.load(std::memory_order_acquire)) {
+            const auto ss = scheduler.stats();
+            CHECK(ss.submitted == ss.completed + ss.cancelled + ss.failed +
+                                      ss.resource_unavailable + ss.queue_full + ss.stopped +
+                                      ss.pending_current + ss.running_current);
+            CHECK(ss.pending_peak >= ss.pending_current);
+            CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
+            const auto ms = manager->stats();
+            CHECK(ms.acquire_misses == ms.loads_succeeded);
+            std::this_thread::yield();
+        }
+    });
+
+    producers.clear();
+    for (auto& batch : batches) {
+        for (auto& h : batch) {
+            (void)h.result().get();
+        }
+    }
+    done.store(true, std::memory_order_release);
+    refresher.join();
+    observer.join();
+
+    const auto ss = scheduler.stats();
+    CHECK(ss.submitted == static_cast<std::uint64_t>(kTotal));
+    CHECK(ss.pending_current == 0 && ss.running_current == 0);
+    CHECK(ss.submitted == ss.completed + ss.cancelled + ss.failed + ss.resource_unavailable +
+                              ss.queue_full + ss.stopped);
+    CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
+
+    const auto ms = manager->stats();
+    CHECK(ms.acquire_misses == ms.loads_succeeded);
+    CHECK(ms.acquire_hits + ms.acquire_misses + ms.rejections_pressure + ms.rejections_budget +
+              ms.rejections_busy + ms.rejections_unknown + ms.loads_failed >
+          0);
+
+    (void)manager->trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager->memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -728,6 +839,7 @@ int main(int argc, char** argv) {
         {"stress_c_api_multithread", stress_c_api_multithread},
         {"stress_scheduler_burst_queue", stress_scheduler_burst_queue},
         {"stress_unregister_set_estimate_contention", stress_unregister_set_estimate_contention},
+        {"stress_hysteresis_and_stats_contention", stress_hysteresis_and_stats_contention},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

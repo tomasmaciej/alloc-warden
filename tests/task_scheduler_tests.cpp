@@ -616,6 +616,103 @@ void scheduler_large_queue_priority() {
     }
 }
 
+void scheduler_stats() {
+    auto manager = manager_with_resources();
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 2});
+
+    auto st = scheduler.stats();
+    CHECK(st.submitted == 0 && st.completed == 0 && st.cancelled == 0 && st.failed == 0 &&
+          st.resource_unavailable == 0 && st.queue_full == 0 && st.stopped == 0 &&
+          st.pending_current == 0 && st.running_current == 0 && st.pending_peak == 0 &&
+          st.total_queue_wait_ns == 0 && st.max_queue_wait_ns == 0);
+
+    Gate gate;
+    std::latch entered(1);
+    std::atomic<bool> observed_post_complete_stats{false};
+
+    auto blocker = scheduler.submit(
+        "a",
+        [&](Resource&, std::stop_token token) {
+            entered.count_down();
+            gate.wait(token);
+        },
+        TaskPriority::Normal,
+        [&](const TaskResult& res) {
+            // on_complete runs outside scheduler lock after terminal stats are recorded.
+            const auto snap = scheduler.stats();
+            observed_post_complete_stats =
+                (res.status == TaskStatus::Completed && snap.completed >= 1 &&
+                 snap.running_current == 0);
+        });
+    entered.wait();
+
+    // Queue 2 pending tasks (hitting max_pending_tasks = 2) and 1 overflow task (QueueFull).
+    auto queued_cancel = scheduler.submit("a", noop, TaskPriority::Low);
+    auto queued_run = scheduler.submit("a", noop, TaskPriority::High);
+    auto full = scheduler.submit("a", noop, TaskPriority::Normal);
+    CHECK(result(full).status == TaskStatus::QueueFull);
+
+    // Wait briefly so queued_run accumulates measurable queue wait time.
+    std::this_thread::sleep_for(5ms);
+
+    st = scheduler.stats();
+    CHECK(st.submitted == 4 && st.running_current == 1 && st.pending_current == 2 &&
+          st.pending_peak == 2 && st.queue_full == 1);
+    CHECK(st.submitted == st.completed + st.cancelled + st.failed + st.resource_unavailable +
+                              st.queue_full + st.stopped + st.pending_current + st.running_current);
+
+    // Cancel one pending task.
+    CHECK(queued_cancel.cancel());
+    CHECK(result(queued_cancel).status == TaskStatus::Cancelled);
+    st = scheduler.stats();
+    CHECK(st.pending_current == 1 && st.cancelled == 1);
+
+    // Release blocker: blocker and queued_run both complete.
+    gate.release();
+    completed(blocker);
+    completed(queued_run);
+    CHECK(observed_post_complete_stats.load());
+
+    // Trigger Failed and ResourceUnavailable.
+    auto bad = scheduler.submit("a", [](Resource&, std::stop_token) {
+        throw std::runtime_error("boom");
+    });
+    CHECK(result(bad).status == TaskStatus::Failed);
+    auto missing = scheduler.submit("missing", noop);
+    CHECK(result(missing).status == TaskStatus::ResourceUnavailable);
+
+    // Trigger running cancel and Stopped.
+    Gate gate2;
+    std::latch entered2(1);
+    auto cancel_running = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        entered2.count_down();
+        gate2.wait(token);
+    });
+    entered2.wait();
+    CHECK(cancel_running.cancel());
+    CHECK(result(cancel_running).status == TaskStatus::Cancelled);
+
+    scheduler.request_stop();
+    auto stopped = scheduler.submit("a", noop);
+    CHECK(result(stopped).status == TaskStatus::Stopped);
+
+    st = scheduler.stats();
+    CHECK(st.submitted == 8);
+    CHECK(st.completed == 2);
+    CHECK(st.cancelled == 2);
+    CHECK(st.failed == 1);
+    CHECK(st.resource_unavailable == 1);
+    CHECK(st.queue_full == 1);
+    CHECK(st.stopped == 1);
+    CHECK(st.pending_current == 0);
+    CHECK(st.running_current == 0);
+    CHECK(st.pending_peak == 2);
+    CHECK(st.max_queue_wait_ns > 0);
+    CHECK(st.total_queue_wait_ns >= st.max_queue_wait_ns);
+    CHECK(st.submitted == st.completed + st.cancelled + st.failed + st.resource_unavailable +
+                              st.queue_full + st.stopped);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -640,6 +737,7 @@ int main(int argc, char** argv) {
         {"scheduler_completion_callback", scheduler_completion_callback},
         {"scheduler_concurrent_stop", scheduler_concurrent_stop},
         {"scheduler_large_queue_priority", scheduler_large_queue_priority},
+        {"scheduler_stats", scheduler_stats},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

@@ -63,6 +63,10 @@ struct aw_stop_callback {
 struct aw_memory_probe {
     std::unique_ptr<aw::MemoryProbe> impl;
 };
+struct aw_pressure_controller {
+    aw::MemoryPressureController impl;
+    explicit aw_pressure_controller(aw::MemoryPressureOptions options) : impl(options) {}
+};
 
 namespace {
 
@@ -220,6 +224,18 @@ aw::MemoryEstimate from_c(aw_memory_estimate value) {
 }
 aw_admission_snapshot to_c(aw::AdmissionSnapshot value) {
     return {to_c(value.remaining), value.revision};
+}
+aw_manager_stats to_c(const aw::ResourceManagerStats& value) {
+    return {value.acquire_hits,       value.acquire_misses,     value.loads_succeeded,
+            value.loads_failed,       value.evictions_lru,      value.evictions_manual,
+            value.evictions_trim,     value.rejections_busy,    value.rejections_budget,
+            value.rejections_pressure, value.rejections_unknown};
+}
+aw_scheduler_stats to_c(const aw::TaskSchedulerStats& value) {
+    return {value.submitted,           value.completed,        value.cancelled,
+            value.failed,              value.resource_unavailable, value.queue_full,
+            value.stopped,             value.pending_current,  value.running_current,
+            value.pending_peak,        value.total_queue_wait_ns, value.max_queue_wait_ns};
 }
 
 int64_t steady_time_point_to_ns(std::chrono::steady_clock::time_point tp) {
@@ -472,6 +488,20 @@ aw_status aw_manager_get_estimate(const aw_manager* manager, const char* id,
     });
 }
 
+aw_status aw_manager_get_stats(const aw_manager* manager, aw_manager_stats* out_stats) {
+    if (!out_stats) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_stats = {};
+    if (!manager) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        *out_stats = to_c(manager->impl->stats());
+        return AW_OK;
+    });
+}
+
 aw_status aw_lease_get(const aw_lease* lease, void** out_resource) {
     if (!out_resource) {
         return AW_INVALID_ARGUMENT;
@@ -514,10 +544,25 @@ void aw_scheduler_destroy(aw_scheduler* scheduler) {
 }
 
 aw_status aw_scheduler_request_stop(aw_scheduler* scheduler) {
-    if (!scheduler)
+    if (!scheduler) {
         return AW_INVALID_ARGUMENT;
+    }
     return boundary([&]() -> aw_status {
         scheduler->impl.request_stop();
+        return AW_OK;
+    });
+}
+
+aw_status aw_scheduler_get_stats(const aw_scheduler* scheduler, aw_scheduler_stats* out_stats) {
+    if (!out_stats) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_stats = {};
+    if (!scheduler) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        *out_stats = to_c(scheduler->impl.stats());
         return AW_OK;
     });
 }
@@ -700,8 +745,9 @@ aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expected_rev
 aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe* probe,
                                       const aw_pressure_options* options,
                                       aw_pressure_result* out_result) {
-    if (!out_result)
+    if (!out_result) {
         return AW_INVALID_ARGUMENT;
+    }
     *out_result = {};
     if (!manager || !probe ||
         (options && (!options->max_sample_age_ms || options->trim_on_critical > 1))) {
@@ -709,18 +755,71 @@ aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe
     }
     return boundary([&]() -> aw_status {
         aw::MemoryPressureOptions config;
-        if (options)
+        if (options) {
             config = {options->safety_reserve, options->low_headroom,
                       std::chrono::milliseconds(options->max_sample_age_ms),
-                      options->trim_on_critical != 0};
+                      options->trim_on_critical != 0, 0};
+        }
         auto result = aw::MemoryPressureController(config).refresh(*manager->impl, *probe->impl);
         aw_pressure_result mapped{};
         mapped.observation = to_c(result.observation);
         mapped.pressure = static_cast<aw_memory_pressure>(result.pressure);
         mapped.applied = result.applied.has_value();
         mapped.observed_headroom = result.observed_headroom;
-        if (result.applied)
+        if (result.applied) {
             mapped.admission = to_c(*result.applied);
+        }
+        mapped.evicted = result.evicted;
+        *out_result = mapped;
+        return AW_OK;
+    });
+}
+
+aw_status aw_pressure_controller_create(const aw_pressure_controller_options* options,
+                                        aw_pressure_controller** out_controller) {
+    if (!out_controller) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_controller = nullptr;
+    if (options && (!options->max_sample_age_ms || options->trim_on_critical > 1)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        aw::MemoryPressureOptions config;
+        if (options) {
+            config = {options->safety_reserve, options->low_headroom,
+                      std::chrono::milliseconds(options->max_sample_age_ms),
+                      options->trim_on_critical != 0, options->hysteresis};
+        }
+        *out_controller = new aw_pressure_controller(config);
+        return AW_OK;
+    });
+}
+
+void aw_pressure_controller_destroy(aw_pressure_controller* controller) {
+    delete controller;
+}
+
+aw_status aw_pressure_controller_refresh(aw_pressure_controller* controller, aw_manager* manager,
+                                         const aw_memory_probe* probe,
+                                         aw_pressure_result* out_result) {
+    if (!out_result) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_result = {};
+    if (!controller || !manager || !probe) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        auto result = controller->impl.refresh(*manager->impl, *probe->impl);
+        aw_pressure_result mapped{};
+        mapped.observation = to_c(result.observation);
+        mapped.pressure = static_cast<aw_memory_pressure>(result.pressure);
+        mapped.applied = result.applied.has_value();
+        mapped.observed_headroom = result.observed_headroom;
+        if (result.applied) {
+            mapped.admission = to_c(*result.applied);
+        }
         mapped.evicted = result.evicted;
         *out_result = mapped;
         return AW_OK;

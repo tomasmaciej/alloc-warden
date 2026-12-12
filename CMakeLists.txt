@@ -281,7 +281,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     target_link_libraries(alloc_warden_c_api_integration_tests PRIVATE ${ALLOC_WARDEN_C_API_TEST_LIB})
     set_target_properties(alloc_warden_c_api_integration_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     foreach(test_name IN ITEMS scheduler errors lifetime admission probe calibration estimate invalid
-            submit_ex stop_callback unregister)
+            submit_ex stop_callback unregister stats pressure_controller)
         add_test(NAME c_api_integration_${test_name} COMMAND alloc_warden_c_api_integration_tests ${test_name})
         set_tests_properties(c_api_integration_${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -310,7 +310,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
             lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic
-            unregister_lifecycle unregister_transitions unregister_during_eviction set_estimate)
+            unregister_lifecycle unregister_transitions unregister_during_eviction set_estimate
+            manager_stats)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -321,7 +322,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             scheduler_resource_errors scheduler_exception scheduler_shutdown scheduler_lifetime
             scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
             scheduler_parallel_budget scheduler_concurrent_submit
-            scheduler_completion_callback scheduler_concurrent_stop scheduler_large_queue_priority)
+            scheduler_completion_callback scheduler_concurrent_stop scheduler_large_queue_priority
+            scheduler_stats)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -330,7 +332,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     foreach(test_name IN ITEMS pressure_disabled pressure_classification pressure_unknown
             pressure_credit pressure_logical_budget pressure_trim pressure_inflight
             pressure_failed_factory pressure_sample_race pressure_parallel pressure_scheduler pressure_limits
-            pressure_extreme_timestamp)
+            pressure_extreme_timestamp pressure_hysteresis_transitions
+            pressure_hysteresis_edge_cases)
         add_test(NAME ${test_name} COMMAND alloc_warden_memory_pressure_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -391,7 +394,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     endif()
     foreach(test_name IN ITEMS stress_lru_trim_contention stress_scheduler_cancel_stop_callbacks
             stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue
-            stress_unregister_set_estimate_contention)
+            stress_unregister_set_estimate_contention stress_hysteresis_and_stats_contention)
         add_test(NAME ${test_name} COMMAND alloc_warden_stress_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 LABELS "stress")
     endforeach()

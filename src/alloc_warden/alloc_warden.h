@@ -120,6 +120,22 @@ AW_API aw_status aw_manager_set_budget(aw_manager* manager, uint64_t budget);
 AW_API aw_status aw_manager_get_estimate(const aw_manager* manager, const char* id,
                                          aw_memory_estimate* out_estimate);
 
+/* Lifetime resource manager counters captured consistently under the manager lock. */
+typedef struct aw_manager_stats {
+    uint64_t acquire_hits;
+    uint64_t acquire_misses;
+    uint64_t loads_succeeded;
+    uint64_t loads_failed;
+    uint64_t evictions_lru;
+    uint64_t evictions_manual;
+    uint64_t evictions_trim;
+    uint64_t rejections_busy;
+    uint64_t rejections_budget;
+    uint64_t rejections_pressure;
+    uint64_t rejections_unknown;
+} aw_manager_stats;
+AW_API aw_status aw_manager_get_stats(const aw_manager* manager, aw_manager_stats* out_stats);
+
 /* The native handle is borrowed, valid only until the lease is destroyed.
  * Do not free it or use it after releasing the lease. */
 AW_API aw_status aw_lease_get(const aw_lease* lease, void** out_resource);
@@ -168,6 +184,23 @@ AW_API aw_status aw_scheduler_create(aw_manager* manager, const aw_scheduler_opt
                                      aw_scheduler** out_scheduler);
 AW_API void aw_scheduler_destroy(aw_scheduler* scheduler);
 AW_API aw_status aw_scheduler_request_stop(aw_scheduler* scheduler);
+/* Lifetime scheduler counters and live queue gauges captured atomically. */
+typedef struct aw_scheduler_stats {
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t cancelled;
+    uint64_t failed;
+    uint64_t resource_unavailable;
+    uint64_t queue_full;
+    uint64_t stopped;
+    uint64_t pending_current;
+    uint64_t running_current;
+    uint64_t pending_peak;
+    uint64_t total_queue_wait_ns;
+    uint64_t max_queue_wait_ns;
+} aw_scheduler_stats;
+AW_API aw_status aw_scheduler_get_stats(const aw_scheduler* scheduler,
+                                        aw_scheduler_stats* out_stats);
 /* QueueFull/Stopped are terminal task results, not submission API errors. */
 AW_API aw_status aw_scheduler_submit(aw_scheduler* scheduler, const char* id,
                                      aw_task_priority priority, aw_task_fn callback, void* context,
@@ -272,6 +305,22 @@ AW_API aw_status aw_manager_update_admission(aw_manager* manager, uint64_t expec
 AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe* probe,
                                              const aw_pressure_options* options,
                                              aw_pressure_result* out_result);
+/* Stateful pressure controller supporting hysteresis across refreshes. NULL options
+ * selects core defaults. Controller destruction must not race with refresh calls. */
+typedef struct aw_pressure_controller aw_pressure_controller;
+typedef struct aw_pressure_controller_options {
+    uint64_t safety_reserve;
+    uint64_t low_headroom;
+    uint64_t hysteresis;
+    uint32_t max_sample_age_ms;
+    uint32_t trim_on_critical;
+} aw_pressure_controller_options;
+AW_API aw_status aw_pressure_controller_create(const aw_pressure_controller_options* options,
+                                               aw_pressure_controller** out_controller);
+AW_API void aw_pressure_controller_destroy(aw_pressure_controller* controller);
+AW_API aw_status aw_pressure_controller_refresh(aw_pressure_controller* controller,
+                                                aw_manager* manager, const aw_memory_probe* probe,
+                                                aw_pressure_result* out_result);
 /* Returns AW_BUSY for active/loaded resources and AW_ESTIMATE_REJECTED on overflow,
  * without changing existing estimates. */
 AW_API aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,

@@ -598,10 +598,9 @@ void unregister_during_eviction() {
         std::latch entered(1), resume(1);
         int live = 0, loads = 0;
         ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
-        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
-                                             return std::make_unique<SlowDestructor>(entered,
-                                                                                     resume);
-                                         }}));
+        CHECK(manager.register_resource(
+            {"victim", {60, 0, 0},
+             [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
         CHECK(manager.register_resource(fake("target", {60, 0, 0}, live, loads)));
         CHECK(manager.acquire("victim"));
 
@@ -625,10 +624,9 @@ void unregister_during_eviction() {
         int old_live = 0, old_loads = 0;
         int new_live = 0, new_loads = 0;
         ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
-        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
-                                             return std::make_unique<SlowDestructor>(entered,
-                                                                                     resume);
-                                         }}));
+        CHECK(manager.register_resource(
+            {"victim", {60, 0, 0},
+             [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
         CHECK(manager.register_resource(fake("target", {60, 0, 0}, old_live, old_loads)));
         CHECK(manager.acquire("victim"));
 
@@ -701,6 +699,69 @@ void set_estimate() {
     CHECK(manager.admission().remaining == 5);
 }
 
+void manager_stats() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    auto s = manager.stats();
+    CHECK(s.acquire_hits == 0 && s.acquire_misses == 0 && s.loads_succeeded == 0 &&
+          s.loads_failed == 0 && s.evictions_lru == 0 && s.evictions_manual == 0 &&
+          s.evictions_trim == 0 && s.rejections_busy == 0 && s.rejections_budget == 0 &&
+          s.rejections_pressure == 0 && s.rejections_unknown == 0);
+
+    CHECK(manager.register_resource(fake("a", {50, 10, 10}, live, loads)));
+    CHECK(manager.register_resource(fake("b", {50, 10, 10}, live, loads)));
+    CHECK(manager.register_resource(fake("huge", {150, 0, 0}, live, loads)));
+    CHECK(manager.register_resource({"bad", {20, 0, 0}, []() -> std::unique_ptr<Resource> {
+                                         return nullptr;
+                                     }}));
+
+    // Unknown rejection
+    CHECK(manager.acquire("missing").error == AcquireError::UnknownResource);
+    // Cold load miss + Busy rejection + Warm cache hit
+    {
+        auto lease = manager.acquire("a");
+        CHECK(lease);
+        CHECK(manager.acquire("a").error == AcquireError::Busy);
+    }
+    {
+        auto lease = manager.acquire("a");
+        CHECK(lease);
+    }
+    // Budget rejection (huge never fits)
+    CHECK(manager.acquire("huge").error == AcquireError::BudgetExceeded);
+    // Load failure
+    CHECK(manager.acquire("bad").error == AcquireError::LoadFailed);
+    // LRU eviction: acquiring "b" evicts idle "a"
+    {
+        auto lease = manager.acquire("b");
+        CHECK(lease);
+    }
+    // Manual unload on loaded "b", then idempotent unload on unloaded "b" (must not increment)
+    CHECK(manager.unload("b"));
+    CHECK(manager.unload("b"));
+    // Trim idle: load "a" and trim it
+    CHECK(manager.acquire("a"));
+    CHECK(manager.trim_idle() == 1);
+    CHECK(manager.trim_idle() == 0);
+    // Memory pressure rejection
+    CHECK(manager.update_admission_limit(manager.admission().revision, 0));
+    CHECK(manager.acquire("a").error == AcquireError::MemoryPressure);
+
+    s = manager.stats();
+    CHECK(s.acquire_hits == 1);
+    CHECK(s.acquire_misses == 3);
+    CHECK(s.loads_succeeded == 3);
+    CHECK(s.loads_failed == 1);
+    CHECK(s.evictions_lru == 1);
+    CHECK(s.evictions_manual == 1);
+    CHECK(s.evictions_trim == 1);
+    CHECK(s.rejections_busy == 1);
+    CHECK(s.rejections_budget == 1);
+    CHECK(s.rejections_pressure == 1);
+    CHECK(s.rejections_unknown == 1);
+    CHECK(live == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -730,7 +791,8 @@ int main(int argc, char** argv) {
         {"unregister_lifecycle", unregister_lifecycle},
         {"unregister_transitions", unregister_transitions},
         {"unregister_during_eviction", unregister_during_eviction},
-        {"set_estimate", set_estimate}};
+        {"set_estimate", set_estimate},
+        {"manager_stats", manager_stats}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;

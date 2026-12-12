@@ -24,6 +24,21 @@ struct AdmissionSnapshot {
 };
 enum class EvictionPolicy { Manual, LeastRecentlyUsed };
 
+// Monotonic lifetime counters captured consistently under the manager lock.
+struct ResourceManagerStats {
+    std::uint64_t acquire_hits = 0;
+    std::uint64_t acquire_misses = 0;
+    std::uint64_t loads_succeeded = 0;
+    std::uint64_t loads_failed = 0;
+    std::uint64_t evictions_lru = 0;
+    std::uint64_t evictions_manual = 0;
+    std::uint64_t evictions_trim = 0;
+    std::uint64_t rejections_busy = 0;
+    std::uint64_t rejections_budget = 0;
+    std::uint64_t rejections_pressure = 0;
+    std::uint64_t rejections_unknown = 0;
+};
+
 // Operations are thread-safe while the manager is alive. Destruction requires that no manager
 // calls are in flight. A lease can outlive the manager and can be moved to another thread.
 // A single lease and the resource it borrows must not be used concurrently without synchronization.
@@ -98,6 +113,7 @@ class ResourceManager final {
     std::size_t trim_idle();
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;
     [[nodiscard]] MemorySnapshot memory() const;
+    [[nodiscard]] ResourceManagerStats stats() const;
     [[nodiscard]] bool set_budget(Bytes budget);
     [[nodiscard]] AdmissionSnapshot admission() const;
     // Compare-and-update: rejects a sample if a lifecycle or limit change intervened.
@@ -122,6 +138,7 @@ class ResourceManager final {
     // Shared with leases; protected by mutex_, even when released on another thread.
     std::shared_ptr<std::uint64_t> admission_revision_ = std::make_shared<std::uint64_t>(0);
     std::shared_ptr<std::uint64_t> lru_clock_ = std::make_shared<std::uint64_t>(0);
+    ResourceManagerStats stats_{};
 };
 
 }  // namespace alloc_warden
