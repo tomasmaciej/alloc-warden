@@ -56,6 +56,36 @@ bool is_sample_fresh(std::chrono::steady_clock::time_point sampled_at,
     }
 }
 
+struct Classification {
+    MemoryPressure pressure;
+    Bytes headroom;
+};
+
+Classification classify_pressure(Bytes available, const MemoryPressureOptions& options,
+                                 MemoryPressure previous) noexcept {
+    if (available <= options.safety_reserve) {
+        return {MemoryPressure::Critical, 0};
+    }
+    const Bytes raw_headroom = available - options.safety_reserve;
+    if (previous == MemoryPressure::Critical && raw_headroom <= options.hysteresis) {
+        // Stay Critical with a closed gate until available exceeds safety_reserve + hysteresis.
+        return {MemoryPressure::Critical, 0};
+    }
+    if (options.low_headroom == 0) {
+        return {MemoryPressure::Normal, raw_headroom};
+    }
+    const bool was_degraded =
+        previous == MemoryPressure::Low || previous == MemoryPressure::Critical;
+    if (was_degraded) {
+        const bool recovered_to_normal =
+            raw_headroom >= options.low_headroom &&
+            (raw_headroom - options.low_headroom) >= options.hysteresis;
+        return {recovered_to_normal ? MemoryPressure::Normal : MemoryPressure::Low, raw_headroom};
+    }
+    return {raw_headroom < options.low_headroom ? MemoryPressure::Low : MemoryPressure::Normal,
+            raw_headroom};
+}
+
 }  // namespace
 
 MemoryPressureController::MemoryPressureController(MemoryPressureOptions options)
@@ -65,9 +95,42 @@ MemoryPressureController::MemoryPressureController(MemoryPressureOptions options
     }
 }
 
+MemoryPressureController::MemoryPressureController(const MemoryPressureController& other) noexcept
+    : options_(other.options_),
+      last_pressure_(other.last_pressure_.load(std::memory_order_acquire)) {}
+
+MemoryPressureController& MemoryPressureController::operator=(
+    const MemoryPressureController& other) noexcept {
+    if (this != &other) {
+        options_ = other.options_;
+        last_pressure_.store(other.last_pressure_.load(std::memory_order_acquire),
+                             std::memory_order_release);
+    }
+    return *this;
+}
+
+MemoryPressureController::MemoryPressureController(MemoryPressureController&& other) noexcept
+    : options_(other.options_),
+      last_pressure_(other.last_pressure_.load(std::memory_order_acquire)) {}
+
+MemoryPressureController& MemoryPressureController::operator=(
+    MemoryPressureController&& other) noexcept {
+    if (this != &other) {
+        options_ = other.options_;
+        last_pressure_.store(other.last_pressure_.load(std::memory_order_acquire),
+                             std::memory_order_release);
+    }
+    return *this;
+}
+
+MemoryPressure MemoryPressureController::last_pressure() const noexcept {
+    return last_pressure_.load(std::memory_order_acquire);
+}
+
 MemoryPressureResult MemoryPressureController::refresh(ResourceManager& manager,
                                                        const MemoryProbe& probe) const {
     const auto revision = manager.admission().revision;
+    const auto previous = last_pressure_.load(std::memory_order_acquire);
     MemoryPressureResult result;
     try {
         result.observation = probe.sample(MemoryDetail::Basic);
@@ -80,16 +143,14 @@ MemoryPressureResult MemoryPressureController::refresh(ResourceManager& manager,
     const auto& device = observation.device;
     if (device.available && (!device.total || *device.available <= *device.total) &&
         is_sample_fresh(observation.sampled_at, now, options_.max_sample_age)) {
-        if (*device.available <= options_.safety_reserve) {
-            result.pressure = MemoryPressure::Critical;
-        } else {
-            result.observed_headroom = *device.available - options_.safety_reserve;
-            result.pressure = result.observed_headroom < options_.low_headroom
-                                  ? MemoryPressure::Low
-                                  : MemoryPressure::Normal;
-        }
+        const auto classified = classify_pressure(*device.available, options_, previous);
+        result.pressure = classified.pressure;
+        result.observed_headroom = classified.headroom;
     }
     result.applied = manager.update_admission_limit(revision, result.observed_headroom);
+    if (result.applied && result.pressure != MemoryPressure::Unknown) {
+        last_pressure_.store(result.pressure, std::memory_order_release);
+    }
     if (result.applied && result.pressure == MemoryPressure::Critical &&
         options_.trim_on_critical) {
         result.evicted = manager.trim_idle();

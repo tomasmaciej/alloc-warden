@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <future>
@@ -26,6 +27,23 @@ struct TaskResult {
 struct SchedulerOptions {
     std::size_t max_concurrent_tasks = 1;
     std::size_t max_pending_tasks = 64;
+};
+
+// Lifetime counters and live queue gauges captured atomically under the scheduler lock.
+// Queue wait times measure enqueue-to-dispatch latency for tasks picked up by a worker.
+struct TaskSchedulerStats {
+    std::uint64_t submitted = 0;
+    std::uint64_t completed = 0;
+    std::uint64_t cancelled = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t resource_unavailable = 0;
+    std::uint64_t queue_full = 0;
+    std::uint64_t stopped = 0;
+    std::uint64_t pending_current = 0;
+    std::uint64_t running_current = 0;
+    std::uint64_t pending_peak = 0;
+    std::uint64_t total_queue_wait_ns = 0;
+    std::uint64_t max_queue_wait_ns = 0;
 };
 
 // The borrowed resource is valid only for the synchronous callback. Do not retain it or
@@ -82,6 +100,7 @@ class TaskScheduler final {
     // Does not join workers; stop callbacks and queued capture destruction may run synchronously.
     // Concurrent callers wait until stop dispatch and pending cancellations finish.
     void request_stop();
+    [[nodiscard]] TaskSchedulerStats stats() const;
 
    private:
     static void worker(const std::shared_ptr<State>& state);

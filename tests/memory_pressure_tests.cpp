@@ -325,6 +325,156 @@ void pressure_extreme_timestamp() {
     CHECK(result.applied && result.applied->remaining == 0);
 }
 
+void pressure_hysteresis_transitions() {
+    ResourceManager manager(1000);
+    add(manager, "idle", {30, 0, 0});
+    MockProbe probe;
+    MemoryPressureController control({.safety_reserve = 20,
+                                      .low_headroom = 30,
+                                      .max_sample_age = 1000ms,
+                                      .trim_on_critical = true,
+                                      .hysteresis = 10});
+
+    CHECK(control.last_pressure() == MemoryPressure::Unknown);
+
+    // Initial Normal -> Low at raw headroom < 30 (available = 49).
+    probe.available = 50;
+    auto r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Normal && r.observed_headroom == 30);
+    CHECK(control.last_pressure() == MemoryPressure::Normal);
+
+    probe.available = 49;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == 29);
+
+    // Oscillating above base low threshold (50..59) stays Low until >= 20 + 30 + 10 = 60.
+    probe.available = 50;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == 30);
+    probe.available = 59;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == 39);
+    probe.available = 60;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Normal && r.observed_headroom == 40);
+
+    // Drop into Critical at available <= 20; load an idle resource first to verify trim.
+    CHECK(manager.acquire("idle"));
+    CHECK(manager.state("idle") == ResourceState::Ready);
+    probe.available = 20;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Critical && r.observed_headroom == 0);
+    CHECK(r.evicted == 1 && manager.admission().remaining == 0);
+
+    // Bouncing into (20, 30] remains Critical with gate closed (no oscillation).
+    probe.available = 25;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Critical && r.observed_headroom == 0);
+    CHECK(manager.admission().remaining == 0);
+    probe.available = 30;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Critical && r.observed_headroom == 0);
+
+    // Crossing safety_reserve + hysteresis (31) exits Critical into Low (headroom = 11 < 40).
+    probe.available = 31;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == 11);
+    CHECK(manager.admission().remaining == 11);
+
+    // Direct recovery from Critical -> Normal requires headroom >= low_headroom + hysteresis (60).
+    probe.available = 20;
+    CHECK(control.refresh(manager, probe).pressure == MemoryPressure::Critical);
+    probe.available = 59;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == 39);
+
+    probe.available = 20;
+    CHECK(control.refresh(manager, probe).pressure == MemoryPressure::Critical);
+    probe.available = 60;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Normal && r.observed_headroom == 40);
+}
+
+void pressure_hysteresis_edge_cases() {
+    ResourceManager manager(1000);
+    add(manager, "a", {10, 0, 0});
+    MockProbe probe;
+
+    // 1. Stale/Unknown and superseded refreshes must NOT clear hysteresis memory.
+    MemoryPressureController control({.safety_reserve = 20,
+                                      .low_headroom = 30,
+                                      .max_sample_age = 1000ms,
+                                      .trim_on_critical = false,
+                                      .hysteresis = 15});
+    probe.available = 20;
+    CHECK(control.refresh(manager, probe).pressure == MemoryPressure::Critical);
+
+    probe.age = 5000ms;  // Stale -> Unknown, gate closes, last_pressure stays Critical.
+    auto r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Unknown && r.applied->remaining == 0);
+    CHECK(control.last_pressure() == MemoryPressure::Critical);
+
+    // Next valid sample inside Critical hysteresis band (20 + 15 = 35) stays Critical.
+    probe.age = 0ms;
+    probe.available = 35;
+    r = control.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Critical && r.observed_headroom == 0);
+
+    // Superseded refresh with high headroom must not advance last_pressure to Normal.
+    probe.available = 500;
+    probe.during_sample = [&] {
+        CHECK(manager.update_admission_limit(manager.admission().revision, 0));
+    };
+    r = control.refresh(manager, probe);
+    CHECK(!r.applied && control.last_pressure() == MemoryPressure::Critical);
+    probe.during_sample = {};
+
+    // Copy preserves hysteresis state.
+    MemoryPressureController copy = control;
+    probe.available = 35;
+    CHECK(copy.refresh(manager, probe).pressure == MemoryPressure::Critical);
+
+    // 2. low_headroom == 0 exits Critical straight to Normal once > safety_reserve + hysteresis.
+    MemoryPressureController no_low({.safety_reserve = 20,
+                                     .low_headroom = 0,
+                                     .max_sample_age = 1000ms,
+                                     .trim_on_critical = false,
+                                     .hysteresis = 10});
+    probe.available = 20;
+    CHECK(no_low.refresh(manager, probe).pressure == MemoryPressure::Critical);
+    probe.available = 30;
+    CHECK(no_low.refresh(manager, probe).pressure == MemoryPressure::Critical);
+    probe.available = 31;
+    r = no_low.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Normal && r.observed_headroom == 11);
+
+    // 3. Extreme hysteresis (UINT64_MAX) never overflows uint64_t arithmetic.
+    const Bytes max_bytes = std::numeric_limits<Bytes>::max();
+    MemoryPressureController extreme({.safety_reserve = 20,
+                                      .low_headroom = 30,
+                                      .max_sample_age = 1000ms,
+                                      .trim_on_critical = false,
+                                      .hysteresis = max_bytes});
+    probe.total = max_bytes;
+    probe.available = 20;
+    CHECK(extreme.refresh(manager, probe).pressure == MemoryPressure::Critical);
+    probe.available = max_bytes;
+    r = extreme.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Critical && r.observed_headroom == 0);
+
+    // Low with extreme hysteresis also cannot overflow when checking recovery to Normal.
+    MemoryPressureController extreme_low({.safety_reserve = 20,
+                                          .low_headroom = 30,
+                                          .max_sample_age = 1000ms,
+                                          .trim_on_critical = false,
+                                          .hysteresis = max_bytes});
+    probe.available = 40;
+    CHECK(extreme_low.refresh(manager, probe).pressure == MemoryPressure::Low);
+    probe.available = max_bytes;
+    r = extreme_low.refresh(manager, probe);
+    CHECK(r.applied && r.pressure == MemoryPressure::Low && r.observed_headroom == max_bytes - 20);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -342,6 +492,8 @@ int main(int argc, char** argv) {
         {"pressure_scheduler", pressure_scheduler},
         {"pressure_limits", pressure_limits},
         {"pressure_extreme_timestamp", pressure_extreme_timestamp},
+        {"pressure_hysteresis_transitions", pressure_hysteresis_transitions},
+        {"pressure_hysteresis_edge_cases", pressure_hysteresis_edge_cases},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

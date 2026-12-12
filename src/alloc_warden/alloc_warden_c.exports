@@ -9,6 +9,7 @@ _aw_manager_get_admission
 _aw_manager_get_estimate
 _aw_manager_get_memory
 _aw_manager_get_state
+_aw_manager_get_stats
 _aw_manager_raise_estimate
 _aw_manager_refresh_pressure
 _aw_manager_register
@@ -21,8 +22,12 @@ _aw_manager_update_admission
 _aw_memory_probe_create
 _aw_memory_probe_destroy
 _aw_memory_probe_sample
+_aw_pressure_controller_create
+_aw_pressure_controller_destroy
+_aw_pressure_controller_refresh
 _aw_scheduler_create
 _aw_scheduler_destroy
+_aw_scheduler_get_stats
 _aw_scheduler_request_stop
 _aw_scheduler_submit
 _aw_scheduler_submit_ex

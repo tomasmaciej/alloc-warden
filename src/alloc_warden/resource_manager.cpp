@@ -87,11 +87,13 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         // unregister, re-register, unload or update estimates for this ID in the meantime.
         const auto it = slots_.find(id);
         if (it == slots_.end()) {
+            ++stats_.rejections_unknown;
             return {AcquireError::UnknownResource, {}};
         }
         auto& slot = it->second;
         const auto cost = slot.spec.memory;
         if (slot.transition != ResourceState::Unloaded || (slot.loaded && slot.loaded->leased)) {
+            ++stats_.rejections_busy;
             return {AcquireError::Busy, {}};
         }
         const Bytes transient_cost = slot.loaded
@@ -99,16 +101,19 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
                                          : std::max(cost.initialization_extra, cost.working_extra);
         const Bytes resident_cost = slot.loaded ? 0 : cost.resident;
         if (transient_cost > std::numeric_limits<Bytes>::max() - resident_cost) {
+            ++stats_.rejections_budget;
             return {AcquireError::BudgetExceeded, {}};
         }
         const Bytes required = resident_cost + transient_cost;
         if (admission_remaining_ &&
             (*admission_remaining_ == 0 || required > *admission_remaining_)) {
+            ++stats_.rejections_pressure;
             return {AcquireError::MemoryPressure, {}};
         }
         if (required > governor_.snapshot().available) {
             if (policy_ != EvictionPolicy::LeastRecentlyUsed ||
                 eviction_rounds >= kMaxEvictionRounds || !evict_for(required, slot, lock)) {
+                ++stats_.rejections_budget;
                 return {AcquireError::BudgetExceeded, {}};
             }
             ++eviction_rounds;
@@ -118,6 +123,7 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         if (slot.loaded) {
             auto working = governor_.try_reserve(cost.working_extra);
             if (!working) {
+                ++stats_.rejections_budget;
                 return {AcquireError::BudgetExceeded, {}};
             }
             // Consume once, only after both admission checks and reservation succeed.
@@ -126,6 +132,7 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             }
             ++*admission_revision_;
             slot.loaded->leased = true;
+            ++stats_.acquire_hits;
             return {AcquireError::None, Lease(slot.loaded, std::move(*working))};
         }
 
@@ -134,6 +141,7 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         auto resident = governor_.try_reserve(resident_cost);
         auto transient = resident ? governor_.try_reserve(transient_cost) : std::nullopt;
         if (!resident || !transient) {
+            ++stats_.rejections_budget;
             return {AcquireError::BudgetExceeded, {}};
         }
         // Consume once, only after both admission checks and reservations succeed. Even a failed
@@ -159,12 +167,15 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         slot.transition = ResourceState::Unloaded;
         ++*admission_revision_;
         if (!entry) {
+            ++stats_.loads_failed;
             return {AcquireError::LoadFailed, {}};
         }
         slot.loaded = std::move(entry);
         const bool shrunk = transient->shrink(cost.working_extra);
         assert(shrunk);
         (void)shrunk;
+        ++stats_.loads_succeeded;
+        ++stats_.acquire_misses;
         return {AcquireError::None, Lease(slot.loaded, std::move(*transient))};
     }
 }
@@ -231,6 +242,7 @@ bool ResourceManager::evict_for(Bytes required, const Slot& requested, Lock& loc
         victim->loaded->attached = false;
         detached.push_back(std::move(victim->loaded));
     }
+    stats_.evictions_lru += static_cast<std::uint64_t>(victim_count);
     ++*admission_revision_;
 
     lock.unlock();
@@ -255,6 +267,7 @@ UnloadError ResourceManager::try_unload(const std::string& id) {
         return UnloadError::Busy;
     }
     if (slot.loaded) {
+        ++stats_.evictions_manual;
         evict(slot, lock);
     }
     return UnloadError::None;
@@ -355,6 +368,7 @@ std::size_t ResourceManager::trim_idle() {
         victim->loaded->attached = false;
         detached.push_back(std::move(victim->loaded));
     }
+    stats_.evictions_trim += static_cast<std::uint64_t>(victims.size());
     ++*admission_revision_;
 
     lock.unlock();
@@ -384,6 +398,11 @@ std::optional<ResourceState> ResourceManager::state(const std::string& id) const
 MemorySnapshot ResourceManager::memory() const {
     std::lock_guard lock(*mutex_);
     return governor_.snapshot();
+}
+
+ResourceManagerStats ResourceManager::stats() const {
+    std::lock_guard lock(*mutex_);
+    return stats_;
 }
 
 bool ResourceManager::set_budget(Bytes budget) {

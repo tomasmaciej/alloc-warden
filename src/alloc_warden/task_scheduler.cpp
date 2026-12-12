@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <stdexcept>
@@ -29,6 +31,38 @@ constexpr std::size_t priority_index(TaskPriority priority) noexcept {
     return 1;
 }
 
+std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point start,
+                         std::chrono::steady_clock::time_point end) noexcept {
+    if (end <= start) {
+        return 0;
+    }
+    const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
+    return delta.count() > 0 ? static_cast<std::uint64_t>(delta.count()) : 0;
+}
+
+void record_terminal_status(TaskSchedulerStats& stats, TaskStatus status) noexcept {
+    switch (status) {
+        case TaskStatus::Completed:
+            ++stats.completed;
+            break;
+        case TaskStatus::Cancelled:
+            ++stats.cancelled;
+            break;
+        case TaskStatus::ResourceUnavailable:
+            ++stats.resource_unavailable;
+            break;
+        case TaskStatus::Failed:
+            ++stats.failed;
+            break;
+        case TaskStatus::QueueFull:
+            ++stats.queue_full;
+            break;
+        case TaskStatus::Stopped:
+            ++stats.stopped;
+            break;
+    }
+}
+
 }  // namespace
 
 struct TaskScheduler::Job {
@@ -42,6 +76,7 @@ struct TaskScheduler::Job {
     std::promise<TaskResult> promise;
     std::stop_source stop;
     Queue::iterator queue_pos{};
+    std::chrono::steady_clock::time_point enqueued_at{};
     Phase phase = Phase::Pending;
     bool in_queue = false;
     bool cancellation_requested = false;
@@ -92,6 +127,7 @@ struct TaskScheduler::State {
     // Views into Job::resource_id strings owned by running jobs (erased before removing from
     // running).
     std::unordered_set<std::string_view> busy_resources;
+    TaskSchedulerStats stats{};
     bool closing = false;
     bool stop_completed = false;
     std::thread::id stop_thread_id{};
@@ -144,6 +180,7 @@ bool TaskScheduler::TaskHandle::cancel() const {
                 --state->pending_count;
             }
             job->phase = Job::Phase::Finished;
+            ++state->stats.cancelled;
             pending = true;
         } else {
             job->stop_dispatched = true;
@@ -198,16 +235,22 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
     TaskStatus rejected = TaskStatus::Completed;
     {
         std::lock_guard lock(state_->mutex);
+        ++state_->stats.submitted;
         if (state_->closing) {
             rejected = TaskStatus::Stopped;
+            ++state_->stats.stopped;
         } else if (state_->pending_count >= state_->options.max_pending_tasks) {
             rejected = TaskStatus::QueueFull;
+            ++state_->stats.queue_full;
         } else {
             auto& queue = state_->pending[priority_index(priority)];
+            job->enqueued_at = std::chrono::steady_clock::now();
             queue.push_back(job);
             job->queue_pos = std::prev(queue.end());
             job->in_queue = true;
             ++state_->pending_count;
+            state_->stats.pending_peak = std::max(
+                state_->stats.pending_peak, static_cast<std::uint64_t>(state_->pending_count));
         }
         if (rejected != TaskStatus::Completed) {
             job->phase = Job::Phase::Finished;
@@ -238,6 +281,7 @@ void TaskScheduler::request_stop() {
             pending.splice(pending.end(), state_->pending[p]);
         }
         state_->pending_count = 0;
+        state_->stats.cancelled += static_cast<std::uint64_t>(pending.size());
         for (const auto& job : pending) {
             job->in_queue = false;
             job->phase = Job::Phase::Finished;
@@ -295,6 +339,14 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 return;
             }
             job = *next.it;
+            const auto wait_ns = elapsed_ns(job->enqueued_at, std::chrono::steady_clock::now());
+            if (wait_ns >
+                std::numeric_limits<std::uint64_t>::max() - state->stats.total_queue_wait_ns) {
+                state->stats.total_queue_wait_ns = std::numeric_limits<std::uint64_t>::max();
+            } else {
+                state->stats.total_queue_wait_ns += wait_ns;
+            }
+            state->stats.max_queue_wait_ns = std::max(state->stats.max_queue_wait_ns, wait_ns);
             state->busy_resources.insert(job->resource_id);
             state->running.splice(state->running.end(), state->pending[next.priority], next.it);
             --state->pending_count;
@@ -328,6 +380,7 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
             if (job->cancellation_requested) {
                 result = {TaskStatus::Cancelled, AcquireError::None, {}};
             }
+            record_terminal_status(state->stats, result.status);
             job->phase = Job::Phase::Finished;
             state->busy_resources.erase(job->resource_id);
             if (job->in_queue) {
@@ -341,6 +394,14 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
         }
         job->finish(std::move(result));
     }
+}
+
+TaskSchedulerStats TaskScheduler::stats() const {
+    std::lock_guard lock(state_->mutex);
+    TaskSchedulerStats snapshot = state_->stats;
+    snapshot.pending_current = static_cast<std::uint64_t>(state_->pending_count);
+    snapshot.running_current = static_cast<std::uint64_t>(state_->running.size());
+    return snapshot;
 }
 
 }  // namespace alloc_warden

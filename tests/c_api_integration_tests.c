@@ -18,6 +18,9 @@ _Static_assert(sizeof(aw_scheduler_options) == 8, "scheduler options ABI");
 _Static_assert(sizeof(aw_optional_bytes) == 16, "optional bytes ABI");
 _Static_assert(sizeof(aw_calibration_result) == 64, "calibration result ABI");
 _Static_assert(sizeof(aw_pressure_result) == 160, "pressure result ABI");
+_Static_assert(sizeof(aw_pressure_controller_options) == 32, "pressure controller options ABI");
+_Static_assert(sizeof(aw_manager_stats) == 88, "manager stats ABI");
+_Static_assert(sizeof(aw_scheduler_stats) == 96, "scheduler stats ABI");
 
 typedef struct fixture {
     unsigned loads, destroys, calls;
@@ -197,9 +200,12 @@ static void calibration(void) {
         rss_observation(2, 190, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
     aw_memory_observation win_work[] = {
         rss_observation(4, 180, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
-    aw_calibration_run win_run = {
-        rss_observation(1, 20, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),  win_load, 1,
-        rss_observation(3, 160, AW_RESIDENT_WINDOWS_PROCESS_MEMORY), win_work, 1};
+    aw_calibration_run win_run = {rss_observation(1, 20, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),
+                                  win_load,
+                                  1,
+                                  rss_observation(3, 160, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),
+                                  win_work,
+                                  1};
     aw_calibration_options rss_opts = {AW_CALIBRATION_RSS, 0};
     CHECK(aw_calibrate_memory(&win_run, (aw_memory_estimate){0}, &rss_opts, &r) == AW_OK);
     CHECK(r.error == AW_CALIBRATION_OK && r.has_recommended);
@@ -311,6 +317,24 @@ static void invalid(void) {
     aw_stop_callback* sc = NULL;
     CHECK(aw_stop_callback_register(NULL, NULL, NULL, &sc) == AW_INVALID_ARGUMENT && !sc);
     aw_stop_callback_destroy(NULL);
+    aw_manager_stats ms = {0};
+    ms.acquire_hits = 1;
+    CHECK(aw_manager_get_stats(NULL, &ms) == AW_INVALID_ARGUMENT && ms.acquire_hits == 0);
+    CHECK(aw_manager_get_stats(m, NULL) == AW_INVALID_ARGUMENT);
+    aw_scheduler_stats ss = {0};
+    ss.submitted = 1;
+    CHECK(aw_scheduler_get_stats(NULL, &ss) == AW_INVALID_ARGUMENT && ss.submitted == 0);
+    CHECK(aw_scheduler_get_stats(s, NULL) == AW_INVALID_ARGUMENT);
+    aw_pressure_controller* pc = NULL;
+    aw_pressure_controller_options bad_pc_opts = {0, 0, 0, 0, 0};
+    CHECK(aw_pressure_controller_create(&bad_pc_opts, &pc) == AW_INVALID_ARGUMENT && !pc);
+    bad_pc_opts.max_sample_age_ms = 1000;
+    bad_pc_opts.trim_on_critical = 2;
+    CHECK(aw_pressure_controller_create(&bad_pc_opts, &pc) == AW_INVALID_ARGUMENT && !pc);
+    CHECK(aw_pressure_controller_create(NULL, NULL) == AW_INVALID_ARGUMENT);
+    aw_pressure_result pr = {0};
+    CHECK(aw_pressure_controller_refresh(NULL, m, NULL, &pr) == AW_INVALID_ARGUMENT);
+    aw_pressure_controller_destroy(NULL);
     aw_scheduler_destroy(s);
     aw_manager_destroy(m);
     aw_task_destroy(NULL);
@@ -440,6 +464,81 @@ static void stop_callback(void) {
     aw_manager_destroy(m);
 }
 
+static void stats(void) {
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_scheduler* s = make_scheduler(m);
+
+    aw_task* t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+
+    t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+
+    t = submit(s, "unknown", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_RESOURCE_UNAVAILABLE);
+    aw_task_destroy(t);
+
+    t = submit(s, "model", fail, &f);
+    CHECK(wait_result(t).status == AW_TASK_FAILED);
+    aw_task_destroy(t);
+
+    CHECK(aw_manager_unload(m, "model") == AW_OK);
+
+    CHECK(aw_scheduler_request_stop(s) == AW_OK);
+    t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_STOPPED);
+    aw_task_destroy(t);
+
+    aw_manager_stats ms;
+    CHECK(aw_manager_get_stats(m, &ms) == AW_OK);
+    CHECK(ms.acquire_misses == 1 && ms.loads_succeeded == 1 && ms.acquire_hits == 2);
+    CHECK(ms.rejections_unknown == 1 && ms.evictions_manual == 1);
+    CHECK(ms.loads_failed == 0 && ms.evictions_lru == 0 && ms.evictions_trim == 0);
+
+    aw_scheduler_stats ss;
+    CHECK(aw_scheduler_get_stats(s, &ss) == AW_OK);
+    CHECK(ss.submitted == 5 && ss.completed == 2 && ss.resource_unavailable == 1 &&
+          ss.failed == 1 && ss.stopped == 1 && ss.cancelled == 0 && ss.queue_full == 0);
+    CHECK(ss.pending_current == 0 && ss.running_current == 0 && ss.pending_peak >= 1);
+    CHECK(ss.total_queue_wait_ns >= ss.max_queue_wait_ns);
+
+    aw_scheduler_destroy(s);
+    aw_manager_destroy(m);
+}
+
+static void pressure_controller(void) {
+    aw_memory_probe* p = NULL;
+    aw_status status = aw_memory_probe_create(&p);
+    if (status == AW_UNSUPPORTED) {
+        CHECK(!p);
+        return;
+    }
+    CHECK(status == AW_OK && p);
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_pressure_controller* ctrl = NULL;
+    aw_pressure_controller_options opts = {UINT64_MAX, 0, 1024ULL * 1024ULL, 5000, 1};
+    CHECK(aw_pressure_controller_create(&opts, &ctrl) == AW_OK && ctrl != NULL);
+    aw_pressure_result r;
+    CHECK(aw_pressure_controller_refresh(ctrl, m, p, &r) == AW_OK);
+    CHECK(r.applied && r.admission.remaining.present && r.admission.remaining.value == 0);
+    CHECK(r.pressure == AW_PRESSURE_CRITICAL || r.pressure == AW_PRESSURE_UNKNOWN);
+    aw_pressure_controller_destroy(ctrl);
+
+    /* Default (NULL) options path. */
+    ctrl = NULL;
+    CHECK(aw_pressure_controller_create(NULL, &ctrl) == AW_OK && ctrl != NULL);
+    CHECK(aw_pressure_controller_refresh(ctrl, m, p, &r) == AW_OK);
+    CHECK(r.pressure >= AW_PRESSURE_UNKNOWN && r.pressure <= AW_PRESSURE_CRITICAL);
+    aw_pressure_controller_destroy(ctrl);
+
+    aw_manager_destroy(m);
+    aw_memory_probe_destroy(p);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const char* name = argv[1];
@@ -465,6 +564,10 @@ int main(int argc, char** argv) {
         stop_callback();
     else if (!strcmp(name, "unregister"))
         unregister_integration();
+    else if (!strcmp(name, "stats"))
+        stats();
+    else if (!strcmp(name, "pressure_controller"))
+        pressure_controller();
     else
         CHECK(0);
     return 0;
