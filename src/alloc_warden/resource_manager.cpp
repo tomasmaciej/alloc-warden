@@ -55,18 +55,42 @@ bool ResourceManager::register_resource(ResourceSpec spec) {
     return true;
 }
 
+UnregisterError ResourceManager::try_unregister(const std::string& id) {
+    decltype(slots_)::node_type removed;
+    {
+        std::lock_guard lock(*mutex_);
+        const auto it = slots_.find(id);
+        if (it == slots_.end()) {
+            return UnregisterError::UnknownResource;
+        }
+        auto& slot = it->second;
+        if (slot.loaded || slot.transition != ResourceState::Unloaded) {
+            return UnregisterError::Busy;
+        }
+        removed = slots_.extract(it);
+        ++*admission_revision_;
+    }
+    // Destroy removed spec/factory captures outside the manager lock.
+    return UnregisterError::None;
+}
+
+bool ResourceManager::unregister_resource(const std::string& id) {
+    return try_unregister(id) == UnregisterError::None;
+}
+
 ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
     Lock lock(*mutex_);
-    const auto it = slots_.find(id);
-    if (it == slots_.end()) {
-        return {AcquireError::UnknownResource, {}};
-    }
-    // std::map references remain stable across insertions; no unregister operation exists.
-    auto& slot = it->second;
-    const auto& cost = slot.spec.memory;
     constexpr std::size_t kMaxEvictionRounds = 64;
     std::size_t eviction_rounds = 0;
     for (;;) {
+        // Re-lookup each iteration: evict_for() releases the lock, so another caller may
+        // unregister, re-register, unload or update estimates for this ID in the meantime.
+        const auto it = slots_.find(id);
+        if (it == slots_.end()) {
+            return {AcquireError::UnknownResource, {}};
+        }
+        auto& slot = it->second;
+        const auto cost = slot.spec.memory;
         if (slot.transition != ResourceState::Unloaded || (slot.loaded && slot.loaded->leased)) {
             return {AcquireError::Busy, {}};
         }
@@ -118,6 +142,7 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
             *admission_remaining_ -= required;
         }
         ++*admission_revision_;
+        // Loading pins this std::map slot: unregister and estimate updates return Busy until done.
         slot.transition = ResourceState::Loading;
         lock.unlock();
         std::shared_ptr<Entry> entry;
@@ -279,6 +304,35 @@ EstimateUpdateError ResourceManager::try_raise_memory_estimate(const std::string
 
 bool ResourceManager::raise_memory_estimate(const std::string& id, MemoryEstimate minimum) {
     return try_raise_memory_estimate(id, minimum) == EstimateUpdateError::None;
+}
+
+EstimateUpdateError ResourceManager::try_set_memory_estimate(const std::string& id,
+                                                             MemoryEstimate estimate) {
+    std::lock_guard lock(*mutex_);
+    const auto it = slots_.find(id);
+    if (it == slots_.end()) {
+        return EstimateUpdateError::UnknownResource;
+    }
+    auto& slot = it->second;
+    if (slot.loaded || slot.transition != ResourceState::Unloaded) {
+        return EstimateUpdateError::Busy;
+    }
+    if (std::max(estimate.initialization_extra, estimate.working_extra) >
+        std::numeric_limits<Bytes>::max() - estimate.resident) {
+        return EstimateUpdateError::Overflow;
+    }
+    auto& current = slot.spec.memory;
+    if (estimate.resident != current.resident ||
+        estimate.initialization_extra != current.initialization_extra ||
+        estimate.working_extra != current.working_extra) {
+        current = estimate;
+        ++*admission_revision_;
+    }
+    return EstimateUpdateError::None;
+}
+
+bool ResourceManager::set_memory_estimate(const std::string& id, MemoryEstimate estimate) {
+    return try_set_memory_estimate(id, estimate) == EstimateUpdateError::None;
 }
 
 std::size_t ResourceManager::trim_idle() {

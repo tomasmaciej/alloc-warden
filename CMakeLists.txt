@@ -281,7 +281,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     target_link_libraries(alloc_warden_c_api_integration_tests PRIVATE ${ALLOC_WARDEN_C_API_TEST_LIB})
     set_target_properties(alloc_warden_c_api_integration_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     foreach(test_name IN ITEMS scheduler errors lifetime admission probe calibration estimate invalid
-            submit_ex stop_callback)
+            submit_ex stop_callback unregister)
         add_test(NAME c_api_integration_${test_name} COMMAND alloc_warden_c_api_integration_tests ${test_name})
         set_tests_properties(c_api_integration_${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -294,7 +294,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     target_link_libraries(alloc_warden_c_api_tests PRIVATE ${ALLOC_WARDEN_C_API_TEST_LIB})
     set_target_properties(alloc_warden_c_api_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     foreach(test_name IN ITEMS c_api_version c_api_invalid c_api_lifecycle c_api_budget c_api_lru
-            c_api_load_failure c_api_lease_lifetime c_api_descriptor_copy c_api_trim)
+            c_api_load_failure c_api_lease_lifetime c_api_descriptor_copy c_api_trim
+            c_api_unregister)
         add_test(NAME ${test_name} COMMAND alloc_warden_c_api_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -308,7 +309,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     foreach(test_name IN ITEMS reservation overflow move lifetime concurrency lifecycle busy budget failure trim
             loading_transition unloading_transition lru_eviction eviction_protection concurrent_acquire
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
-            lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic)
+            lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic
+            unregister_lifecycle unregister_transitions unregister_during_eviction set_estimate)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -388,7 +390,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
     endif()
     foreach(test_name IN ITEMS stress_lru_trim_contention stress_scheduler_cancel_stop_callbacks
-            stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue)
+            stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue
+            stress_unregister_set_estimate_contention)
         add_test(NAME ${test_name} COMMAND alloc_warden_stress_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 LABELS "stress")
     endforeach()

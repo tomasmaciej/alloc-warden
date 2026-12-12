@@ -234,7 +234,44 @@ static void estimate(void) {
     CHECK(aw_manager_raise_estimate(m, "model", (aw_memory_estimate){UINT64_MAX, 0, 0}) ==
           AW_ESTIMATE_REJECTED);
     CHECK(aw_manager_raise_estimate(m, "other", (aw_memory_estimate){0}) == AW_UNKNOWN_RESOURCE);
+    /* Bidirectional set_estimate: lower, raise, busy, overflow, invalid args. */
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){15, 5, 5}) == AW_OK);
+    CHECK(aw_manager_get_estimate(m, "model", &e) == AW_OK);
+    CHECK(e.resident == 15 && e.initialization_extra == 5 && e.working_extra == 5);
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){UINT64_MAX, 1, 0}) ==
+          AW_ESTIMATE_REJECTED);
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){UINT64_MAX, 0, 1}) ==
+          AW_ESTIMATE_REJECTED);
+    CHECK(aw_manager_set_estimate(m, "other", (aw_memory_estimate){0}) == AW_UNKNOWN_RESOURCE);
+    CHECK(aw_manager_set_estimate(NULL, "model", (aw_memory_estimate){0}) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_estimate(m, "", (aw_memory_estimate){0}) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_acquire(m, "model", &lease) == AW_OK);
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){10, 0, 0}) == AW_BUSY);
+    aw_lease_destroy(lease);
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){10, 0, 0}) == AW_BUSY);
+    CHECK(aw_manager_unload(m, "model") == AW_OK);
+    CHECK(aw_manager_set_estimate(m, "model", (aw_memory_estimate){30, 10, 5}) == AW_OK);
+    CHECK(aw_manager_get_estimate(m, "model", &e) == AW_OK);
+    CHECK(e.resident == 30 && e.initialization_extra == 10 && e.working_extra == 5);
     aw_manager_destroy(m);
+}
+static void unregister_integration(void) {
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_scheduler* s = make_scheduler(m);
+    aw_task* t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+    CHECK(aw_manager_unregister(m, "model") == AW_BUSY);
+    CHECK(aw_manager_unload(m, "model") == AW_OK);
+    CHECK(aw_manager_unregister(m, "model") == AW_OK);
+    t = submit(s, "model", work, &f);
+    aw_task_result r = wait_result(t);
+    CHECK(r.status == AW_TASK_RESOURCE_UNAVAILABLE && r.acquire_status == AW_UNKNOWN_RESOURCE);
+    aw_task_destroy(t);
+    aw_scheduler_destroy(s);
+    aw_manager_destroy(m);
+    CHECK(f.loads == 1 && f.destroys == 1 && f.calls == 1);
 }
 static void invalid(void) {
     aw_scheduler* s = NULL;
@@ -426,6 +463,8 @@ int main(int argc, char** argv) {
         submit_ex();
     else if (!strcmp(name, "stop_callback"))
         stop_callback();
+    else if (!strcmp(name, "unregister"))
+        unregister_integration();
     else
         CHECK(0);
     return 0;

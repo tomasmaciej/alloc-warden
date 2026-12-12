@@ -612,6 +612,112 @@ void stress_scheduler_burst_queue() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void stress_unregister_set_estimate_contention() {
+    constexpr int kResourceCount = 10;
+    constexpr int kAcquirers = 4;
+    constexpr int kMutators = 2;
+    constexpr int kIterations = 250;
+
+    std::atomic<int> live{0};
+    std::atomic<int> acquired_ok{0};
+    std::atomic<int> unregistered_ok{0};
+    std::atomic<int> estimates_updated{0};
+    std::atomic<bool> done{false};
+
+    ResourceManager manager(240, EvictionPolicy::LeastRecentlyUsed);
+    std::vector<std::string> ids;
+    ids.reserve(kResourceCount);
+    for (int i = 0; i < kResourceCount; ++i) {
+        std::string id = "dyn-" + std::to_string(i);
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager.register_resource({id, {48, 16, 16}, [&live, tag] {
+                                             return std::make_unique<TrackedResource>(live, tag);
+                                         }}));
+        ids.push_back(std::move(id));
+    }
+
+    std::latch start_gate(kAcquirers + kMutators);
+    std::vector<std::jthread> acquirers;
+    acquirers.reserve(kAcquirers);
+    for (int w = 0; w < kAcquirers; ++w) {
+        acquirers.emplace_back([&, w] {
+            std::mt19937_64 rng(std::uint64_t{0xD1A00000u} + static_cast<std::uint64_t>(w));
+            std::uniform_int_distribution<int> pick(0, kResourceCount - 1);
+            start_gate.arrive_and_wait();
+            for (int iter = 0; iter < kIterations; ++iter) {
+                const int idx = pick(rng);
+                auto res = manager.acquire(ids[static_cast<std::size_t>(idx)]);
+                if (res) {
+                    auto* typed = dynamic_cast<TrackedResource*>(res.lease.get());
+                    CHECK(typed != nullptr);
+                    CHECK(typed->tag() == static_cast<std::uint64_t>(idx + 1));
+                    acquired_ok.fetch_add(1, std::memory_order_relaxed);
+                    if ((iter & 7) == 0) {
+                        std::this_thread::yield();
+                    }
+                    res.lease.reset();
+                } else {
+                    CHECK(res.error == AcquireError::Busy ||
+                          res.error == AcquireError::BudgetExceeded ||
+                          res.error == AcquireError::UnknownResource);
+                }
+                check_snapshot_invariants(manager.memory());
+            }
+        });
+    }
+
+    std::vector<std::jthread> mutators;
+    mutators.reserve(kMutators);
+    for (int m = 0; m < kMutators; ++m) {
+        mutators.emplace_back([&, m] {
+            std::mt19937_64 rng(std::uint64_t{0xB0070000u} + static_cast<std::uint64_t>(m));
+            std::uniform_int_distribution<int> pick(0, kResourceCount - 1);
+            std::uniform_int_distribution<Bytes> cost_pick(24, 96);
+            start_gate.arrive_and_wait();
+            int step = 0;
+            while (!done.load(std::memory_order_acquire)) {
+                const int idx = pick(rng);
+                const auto& id = ids[static_cast<std::size_t>(idx)];
+                const auto tag = static_cast<std::uint64_t>(idx + 1);
+                if ((step & 3) == 0) {
+                    (void)manager.try_unload(id);
+                    if (manager.try_unregister(id) == UnregisterError::None) {
+                        unregistered_ok.fetch_add(1, std::memory_order_relaxed);
+                        const Bytes res_cost = cost_pick(rng);
+                        (void)manager.register_resource(
+                            {id, {res_cost, 16, 16}, [&live, tag] {
+                                 return std::make_unique<TrackedResource>(live, tag);
+                             }});
+                    }
+                } else if ((step & 3) == 1) {
+                    (void)manager.try_unload(id);
+                    const Bytes res_cost = cost_pick(rng);
+                    if (manager.try_set_memory_estimate(id, {res_cost, 8, 8}) ==
+                        EstimateUpdateError::None) {
+                        estimates_updated.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    (void)manager.trim_idle();
+                }
+                check_snapshot_invariants(manager.memory());
+                ++step;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    acquirers.clear();
+    done.store(true, std::memory_order_release);
+    mutators.clear();
+
+    (void)manager.trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager.memory().reserved == 0);
+    CHECK(acquired_ok.load(std::memory_order_relaxed) > 0);
+    CHECK(unregistered_ok.load(std::memory_order_relaxed) > 0);
+    CHECK(estimates_updated.load(std::memory_order_relaxed) > 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -621,6 +727,7 @@ int main(int argc, char** argv) {
         {"stress_pressure_admission_race", stress_pressure_admission_race},
         {"stress_c_api_multithread", stress_c_api_multithread},
         {"stress_scheduler_burst_queue", stress_scheduler_burst_queue},
+        {"stress_unregister_set_estimate_contention", stress_unregister_set_estimate_contention},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

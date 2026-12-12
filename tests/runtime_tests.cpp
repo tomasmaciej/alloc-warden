@@ -508,6 +508,199 @@ void trim_idle_batch_atomic() {
     CHECK(manager.admission().revision == rev_before + 2);
 }
 
+void unregister_lifecycle() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100);
+    CHECK(manager.try_unregister("missing") == UnregisterError::UnknownResource);
+    CHECK(!manager.unregister_resource("missing"));
+
+    // Verify factory captures are destroyed outside the manager lock on unregister.
+    struct ReentrantGuard {
+        ResourceManager* mgr;
+        bool* observed_unlocked;
+        ~ReentrantGuard() {
+            const auto snap = mgr->memory();
+            *observed_unlocked = (snap.budget == 100 && snap.reserved == 0);
+        }
+    };
+    bool destroyed_unlocked = false;
+    auto guard = std::make_shared<ReentrantGuard>(ReentrantGuard{&manager, &destroyed_unlocked});
+    std::weak_ptr<ReentrantGuard> weak_guard = guard;
+    CHECK(manager.register_resource({"a", {40, 10, 5}, [guard = std::move(guard), &live, &loads] {
+                                         (void)guard;
+                                         ++loads;
+                                         return std::make_unique<FakeResource>(live);
+                                     }}));
+    const auto rev_before = manager.admission().revision;
+    CHECK(manager.try_unregister("a") == UnregisterError::None);
+    CHECK(weak_guard.expired() && destroyed_unlocked);
+    CHECK(manager.admission().revision == rev_before + 1);
+    CHECK(!manager.state("a").has_value());
+    CHECK(!manager.memory_estimate("a").has_value());
+    CHECK(manager.acquire("a").error == AcquireError::UnknownResource);
+    CHECK(manager.try_unregister("a") == UnregisterError::UnknownResource);
+
+    // Re-registering the same ID works and rejects unregister while InUse or Ready.
+    CHECK(manager.register_resource(fake("a", {30, 0, 10}, live, loads)));
+    auto lease = manager.acquire("a");
+    CHECK(lease && loads == 1 && live == 1);
+    CHECK(manager.try_unregister("a") == UnregisterError::Busy);
+    CHECK(!manager.unregister_resource("a"));
+    lease.lease.reset();
+    CHECK(manager.state("a") == ResourceState::Ready);
+    CHECK(manager.try_unregister("a") == UnregisterError::Busy);
+    CHECK(manager.unload("a") && live == 0);
+    CHECK(manager.unregister_resource("a"));
+    CHECK(!manager.state("a").has_value());
+
+    // Registering again after unload+unregister uses the new estimate and factory.
+    int live2 = 0, loads2 = 0;
+    CHECK(manager.register_resource(fake("a", {20, 5, 5}, live2, loads2)));
+    const auto est = manager.memory_estimate("a");
+    CHECK(est && est->resident == 20 && est->initialization_extra == 5 && est->working_extra == 5);
+    auto lease2 = manager.acquire("a");
+    CHECK(lease2 && loads2 == 1 && live2 == 1 && manager.memory().reserved == 25);
+    lease2.lease.reset();
+    CHECK(manager.unload("a") && live2 == 0);
+}
+
+void unregister_transitions() {
+    std::latch loading(1), loaded(1), unloading(1), unloaded(1);
+    ResourceManager manager(100);
+    CHECK(manager.register_resource({"a", {30, 10, 5}, [&] {
+                                         loading.count_down();
+                                         loaded.wait();
+                                         return std::make_unique<SlowDestructor>(unloading,
+                                                                                 unloaded);
+                                     }}));
+    ResourceManager::AcquireResult res{AcquireError::Busy, {}};
+    std::jthread loader([&] { res = manager.acquire("a"); });
+    loading.wait();
+    const auto during_load = manager.try_unregister("a");
+    loaded.count_down();
+    loader.join();
+    CHECK(res && during_load == UnregisterError::Busy);
+    res.lease.reset();
+
+    bool did_unload = false;
+    std::jthread evictor([&] { did_unload = manager.unload("a"); });
+    unloading.wait();
+    const auto during_unload = manager.try_unregister("a");
+    unloaded.count_down();
+    evictor.join();
+    CHECK(did_unload && during_unload == UnregisterError::Busy);
+    CHECK(manager.try_unregister("a") == UnregisterError::None);
+}
+
+void unregister_during_eviction() {
+    // Part 1: Target resource is unregistered while acquire() is unlocked inside evict_for().
+    {
+        std::latch entered(1), resume(1);
+        int live = 0, loads = 0;
+        ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
+                                             return std::make_unique<SlowDestructor>(entered,
+                                                                                     resume);
+                                         }}));
+        CHECK(manager.register_resource(fake("target", {60, 0, 0}, live, loads)));
+        CHECK(manager.acquire("victim"));
+
+        ResourceManager::AcquireResult target_result{AcquireError::None, {}};
+        std::jthread acquirer([&] { target_result = manager.acquire("target"); });
+        entered.wait();
+        // Victim is Unloading (Busy); target is Unloaded and can be unregistered concurrently.
+        CHECK(manager.try_unregister("victim") == UnregisterError::Busy);
+        CHECK(manager.try_unregister("target") == UnregisterError::None);
+        resume.count_down();
+        acquirer.join();
+
+        CHECK(!target_result && target_result.error == AcquireError::UnknownResource);
+        CHECK(loads == 0 && live == 0 && manager.memory().reserved == 0);
+    }
+
+    // Part 2: Target resource is unregistered and re-registered with a new cost/factory during
+    // evict_for(). acquire() must observe the fresh slot and estimate.
+    {
+        std::latch entered(1), resume(1);
+        int old_live = 0, old_loads = 0;
+        int new_live = 0, new_loads = 0;
+        ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
+                                             return std::make_unique<SlowDestructor>(entered,
+                                                                                     resume);
+                                         }}));
+        CHECK(manager.register_resource(fake("target", {60, 0, 0}, old_live, old_loads)));
+        CHECK(manager.acquire("victim"));
+
+        ResourceManager::AcquireResult target_result{AcquireError::None, {}};
+        std::jthread acquirer([&] { target_result = manager.acquire("target"); });
+        entered.wait();
+        CHECK(manager.try_unregister("target") == UnregisterError::None);
+        CHECK(manager.register_resource(fake("target", {45, 0, 5}, new_live, new_loads)));
+        resume.count_down();
+        acquirer.join();
+
+        CHECK(target_result && old_loads == 0 && new_loads == 1 && new_live == 1);
+        CHECK(manager.memory().reserved == 50);
+        target_result.lease.reset();
+        CHECK(manager.unload("target") && new_live == 0);
+    }
+}
+
+void set_estimate() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100);
+    CHECK(manager.try_set_memory_estimate("missing", {10, 0, 0}) ==
+          EstimateUpdateError::UnknownResource);
+    CHECK(!manager.set_memory_estimate("missing", {10, 0, 0}));
+
+    CHECK(manager.register_resource(fake("a", {120, 20, 10}, live, loads)));
+    CHECK(manager.acquire("a").error == AcquireError::BudgetExceeded);
+
+    // Lowering the estimate makes the resource fit the budget and advances admission revision.
+    const auto rev0 = manager.admission().revision;
+    CHECK(manager.try_set_memory_estimate("a", {50, 10, 5}) == EstimateUpdateError::None);
+    CHECK(manager.admission().revision == rev0 + 1);
+    auto est = manager.memory_estimate("a");
+    CHECK(est && est->resident == 50 && est->initialization_extra == 10 && est->working_extra == 5);
+
+    // No-op update must not bump admission revision.
+    CHECK(manager.set_memory_estimate("a", {50, 10, 5}));
+    CHECK(manager.admission().revision == rev0 + 1);
+
+    // Raising via set_memory_estimate also works.
+    CHECK(manager.try_set_memory_estimate("a", {70, 5, 10}) == EstimateUpdateError::None);
+    CHECK(manager.admission().revision == rev0 + 2);
+    est = manager.memory_estimate("a");
+    CHECK(est && est->resident == 70 && est->initialization_extra == 5 && est->working_extra == 10);
+
+    // Overflow rejected without modifying existing estimate or revision.
+    const auto max = std::numeric_limits<Bytes>::max();
+    CHECK(manager.try_set_memory_estimate("a", {max, 1, 0}) == EstimateUpdateError::Overflow);
+    CHECK(manager.try_set_memory_estimate("a", {max, 0, 1}) == EstimateUpdateError::Overflow);
+    CHECK(manager.admission().revision == rev0 + 2);
+    est = manager.memory_estimate("a");
+    CHECK(est && est->resident == 70 && est->initialization_extra == 5 && est->working_extra == 10);
+
+    // Busy when InUse or Ready.
+    auto lease = manager.acquire("a");
+    CHECK(lease && manager.memory().reserved == 80);
+    CHECK(manager.try_set_memory_estimate("a", {10, 0, 0}) == EstimateUpdateError::Busy);
+    lease.lease.reset();
+    CHECK(manager.state("a") == ResourceState::Ready);
+    CHECK(manager.try_set_memory_estimate("a", {10, 0, 0}) == EstimateUpdateError::Busy);
+    CHECK(manager.unload("a"));
+
+    // Lowering estimate never replenishes physical admission credit and invalidates stale rev.
+    CHECK(manager.update_admission_limit(manager.admission().revision, 25));
+    const auto before = manager.admission();
+    CHECK(manager.try_set_memory_estimate("a", {20, 0, 0}) == EstimateUpdateError::None);
+    CHECK(manager.admission().remaining == 25);
+    CHECK(!manager.update_admission_limit(before.revision, 100));
+    CHECK(manager.acquire("a"));
+    CHECK(manager.admission().remaining == 5);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -533,7 +726,11 @@ int main(int argc, char** argv) {
         {"concurrent_budget", concurrent_budget},
         {"lru_deterministic_order", lru_deterministic_order},
         {"batch_eviction_atomic", batch_eviction_atomic},
-        {"trim_idle_batch_atomic", trim_idle_batch_atomic}};
+        {"trim_idle_batch_atomic", trim_idle_batch_atomic},
+        {"unregister_lifecycle", unregister_lifecycle},
+        {"unregister_transitions", unregister_transitions},
+        {"unregister_during_eviction", unregister_during_eviction},
+        {"set_estimate", set_estimate}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;
