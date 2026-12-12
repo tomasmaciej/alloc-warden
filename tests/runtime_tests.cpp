@@ -598,9 +598,10 @@ void unregister_during_eviction() {
         std::latch entered(1), resume(1);
         int live = 0, loads = 0;
         ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
-        CHECK(manager.register_resource(
-            {"victim", {60, 0, 0},
-             [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
+        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
+                                             return std::make_unique<SlowDestructor>(entered,
+                                                                                     resume);
+                                         }}));
         CHECK(manager.register_resource(fake("target", {60, 0, 0}, live, loads)));
         CHECK(manager.acquire("victim"));
 
@@ -624,9 +625,10 @@ void unregister_during_eviction() {
         int old_live = 0, old_loads = 0;
         int new_live = 0, new_loads = 0;
         ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
-        CHECK(manager.register_resource(
-            {"victim", {60, 0, 0},
-             [&] { return std::make_unique<SlowDestructor>(entered, resume); }}));
+        CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
+                                             return std::make_unique<SlowDestructor>(entered,
+                                                                                     resume);
+                                         }}));
         CHECK(manager.register_resource(fake("target", {60, 0, 0}, old_live, old_loads)));
         CHECK(manager.acquire("victim"));
 
@@ -711,9 +713,8 @@ void manager_stats() {
     CHECK(manager.register_resource(fake("a", {50, 10, 10}, live, loads)));
     CHECK(manager.register_resource(fake("b", {50, 10, 10}, live, loads)));
     CHECK(manager.register_resource(fake("huge", {150, 0, 0}, live, loads)));
-    CHECK(manager.register_resource({"bad", {20, 0, 0}, []() -> std::unique_ptr<Resource> {
-                                         return nullptr;
-                                     }}));
+    CHECK(manager.register_resource(
+        {"bad", {20, 0, 0}, []() -> std::unique_ptr<Resource> { return nullptr; }}));
 
     // Unknown rejection
     CHECK(manager.acquire("missing").error == AcquireError::UnknownResource);

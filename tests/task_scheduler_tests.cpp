@@ -640,9 +640,8 @@ void scheduler_stats() {
         [&](const TaskResult& res) {
             // on_complete runs outside scheduler lock after terminal stats are recorded.
             const auto snap = scheduler.stats();
-            observed_post_complete_stats =
-                (res.status == TaskStatus::Completed && snap.completed >= 1 &&
-                 snap.running_current == 0);
+            observed_post_complete_stats = (res.status == TaskStatus::Completed &&
+                                            snap.completed >= 1 && snap.running_current == 0);
         });
     entered.wait();
 
@@ -674,9 +673,8 @@ void scheduler_stats() {
     CHECK(observed_post_complete_stats.load());
 
     // Trigger Failed and ResourceUnavailable.
-    auto bad = scheduler.submit("a", [](Resource&, std::stop_token) {
-        throw std::runtime_error("boom");
-    });
+    auto bad =
+        scheduler.submit("a", [](Resource&, std::stop_token) { throw std::runtime_error("boom"); });
     CHECK(result(bad).status == TaskStatus::Failed);
     auto missing = scheduler.submit("missing", noop);
     CHECK(result(missing).status == TaskStatus::ResourceUnavailable);

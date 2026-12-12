@@ -200,12 +200,9 @@ static void calibration(void) {
         rss_observation(2, 190, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
     aw_memory_observation win_work[] = {
         rss_observation(4, 180, AW_RESIDENT_WINDOWS_PROCESS_MEMORY)};
-    aw_calibration_run win_run = {rss_observation(1, 20, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),
-                                  win_load,
-                                  1,
-                                  rss_observation(3, 160, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),
-                                  win_work,
-                                  1};
+    aw_calibration_run win_run = {
+        rss_observation(1, 20, AW_RESIDENT_WINDOWS_PROCESS_MEMORY),  win_load, 1,
+        rss_observation(3, 160, AW_RESIDENT_WINDOWS_PROCESS_MEMORY), win_work, 1};
     aw_calibration_options rss_opts = {AW_CALIBRATION_RSS, 0};
     CHECK(aw_calibrate_memory(&win_run, (aw_memory_estimate){0}, &rss_opts, &r) == AW_OK);
     CHECK(r.error == AW_CALIBRATION_OK && r.has_recommended);
