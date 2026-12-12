@@ -14,6 +14,7 @@ namespace alloc_warden {
 
 enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed, MemoryPressure };
 enum class UnloadError { None, UnknownResource, Busy };
+enum class UnregisterError { None, UnknownResource, Busy };
 enum class EstimateUpdateError { None, UnknownResource, Busy, Overflow };
 
 // Separate from the logical budget. No limit is installed by default.
@@ -69,6 +70,11 @@ class ResourceManager final {
 
     // Rejects empty IDs, null factories, duplicate IDs and overflowing cold/working estimates.
     [[nodiscard]] bool register_resource(ResourceSpec spec);
+    // Removes an unloaded resource from the catalog and advances admission revision.
+    // Rejects unknown, loaded (Ready/InUse) or transitioning (Loading/Unloading) resources.
+    // Any factory capture destruction runs outside the manager lock.
+    [[nodiscard]] UnregisterError try_unregister(const std::string& id);
+    [[nodiscard]] bool unregister_resource(const std::string& id);
     // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
     // Batch LRU eviction avoids evicting idle entries when total reclaimable bytes are
     // insufficient at planning time; under concurrency, freed budget may be claimed by peers.
@@ -82,6 +88,12 @@ class ResourceManager final {
     [[nodiscard]] EstimateUpdateError try_raise_memory_estimate(const std::string& id,
                                                                 MemoryEstimate minimum);
     [[nodiscard]] bool raise_memory_estimate(const std::string& id, MemoryEstimate minimum);
+    // Explicit bidirectional update (can raise or lower). Only unloaded resources can change
+    // their estimate. Rejects unknown/busy resources and unrepresentable cold/working costs.
+    // Never changes active reservations or replenishes physical admission credit.
+    [[nodiscard]] EstimateUpdateError try_set_memory_estimate(const std::string& id,
+                                                              MemoryEstimate estimate);
+    [[nodiscard]] bool set_memory_estimate(const std::string& id, MemoryEstimate estimate);
     // Evicts idle entries; skips leased and transitioning resources.
     std::size_t trim_idle();
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;

@@ -13,8 +13,10 @@ _aw_manager_raise_estimate
 _aw_manager_refresh_pressure
 _aw_manager_register
 _aw_manager_set_budget
+_aw_manager_set_estimate
 _aw_manager_trim_idle
 _aw_manager_unload
+_aw_manager_unregister
 _aw_manager_update_admission
 _aw_memory_probe_create
 _aw_memory_probe_destroy

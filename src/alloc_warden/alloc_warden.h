@@ -105,6 +105,11 @@ AW_API void aw_manager_destroy(aw_manager* manager);
  * outstanding lease and scheduler from it are destroyed. On registration failure no callback
  * is invoked. Registering an ID does not load it. */
 AW_API aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec);
+/* Removes an unloaded resource from the manager catalog. Returns AW_UNKNOWN_RESOURCE
+ * or AW_BUSY if the resource is loaded (Ready/InUse) or transitioning (Loading/Unloading).
+ * Once AW_OK is returned, the registration's callbacks and context are no longer retained
+ * and the same ID may be registered again. */
+AW_API aw_status aw_manager_unregister(aw_manager* manager, const char* id);
 AW_API aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out_lease);
 AW_API aw_status aw_manager_unload(aw_manager* manager, const char* id);
 AW_API aw_status aw_manager_trim_idle(aw_manager* manager, uint64_t* out_count);
@@ -271,6 +276,11 @@ AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memor
  * without changing existing estimates. */
 AW_API aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
                                            aw_memory_estimate minimum);
+/* Replaces the estimate (may raise or lower) for an unloaded resource. Returns AW_BUSY
+ * for loaded/transitioning resources and AW_ESTIMATE_REJECTED on overflow, without
+ * changing existing estimates. */
+AW_API aw_status aw_manager_set_estimate(aw_manager* manager, const char* id,
+                                         aw_memory_estimate estimate);
 
 typedef int32_t aw_calibration_metric;
 enum { AW_CALIBRATION_PSS = 0, AW_CALIBRATION_RSS = 1 };

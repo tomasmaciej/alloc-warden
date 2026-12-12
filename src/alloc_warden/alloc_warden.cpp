@@ -345,6 +345,23 @@ aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec)
     });
 }
 
+aw_status aw_manager_unregister(aw_manager* manager, const char* id) {
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        switch (manager->impl->try_unregister(id)) {
+            case aw::UnregisterError::None:
+                return AW_OK;
+            case aw::UnregisterError::UnknownResource:
+                return AW_UNKNOWN_RESOURCE;
+            case aw::UnregisterError::Busy:
+                return AW_BUSY;
+        }
+        return AW_INTERNAL_ERROR;
+    });
+}
+
 aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out_lease) {
     if (!out_lease) {
         return AW_INVALID_ARGUMENT;
@@ -712,10 +729,31 @@ aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memory_probe
 
 aw_status aw_manager_raise_estimate(aw_manager* manager, const char* id,
                                     aw_memory_estimate minimum) {
-    if (!manager || !valid_id(id))
+    if (!manager || !valid_id(id)) {
         return AW_INVALID_ARGUMENT;
+    }
     return boundary([&]() -> aw_status {
         switch (manager->impl->try_raise_memory_estimate(id, from_c(minimum))) {
+            case aw::EstimateUpdateError::None:
+                return AW_OK;
+            case aw::EstimateUpdateError::UnknownResource:
+                return AW_UNKNOWN_RESOURCE;
+            case aw::EstimateUpdateError::Busy:
+                return AW_BUSY;
+            case aw::EstimateUpdateError::Overflow:
+                return AW_ESTIMATE_REJECTED;
+        }
+        return AW_INTERNAL_ERROR;
+    });
+}
+
+aw_status aw_manager_set_estimate(aw_manager* manager, const char* id,
+                                  aw_memory_estimate estimate) {
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        switch (manager->impl->try_set_memory_estimate(id, from_c(estimate))) {
             case aw::EstimateUpdateError::None:
                 return AW_OK;
             case aw::EstimateUpdateError::UnknownResource:

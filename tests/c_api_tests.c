@@ -116,6 +116,10 @@ static void test_invalid(void) {
     CHECK(aw_manager_acquire(manager, "x", NULL) == AW_INVALID_ARGUMENT);
     CHECK(aw_manager_unload(manager, "missing") == AW_UNKNOWN_RESOURCE);
     CHECK(aw_manager_unload(NULL, "x") == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_unregister(manager, "missing") == AW_UNKNOWN_RESOURCE);
+    CHECK(aw_manager_unregister(NULL, "x") == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_unregister(manager, NULL) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_unregister(manager, "") == AW_INVALID_ARGUMENT);
     aw_resource_state state = -1;
     CHECK(aw_manager_get_state(manager, "missing", &state) == AW_UNKNOWN_RESOURCE && state == 0);
     CHECK(aw_manager_get_state(manager, "x", NULL) == AW_INVALID_ARGUMENT);
@@ -270,6 +274,29 @@ static void test_trim(void) {
     CHECK(a.destroys == 1 && b.destroys == 1);
 }
 
+static void test_unregister(void) {
+    fixture a = {0}, b = {0};
+    aw_manager* manager = manager_create(100, AW_EVICTION_MANUAL);
+    register_resource(manager, "model", &a);
+    aw_lease* lease = acquire(manager, "model");
+    CHECK(aw_manager_unregister(manager, "model") == AW_BUSY);
+    aw_lease_destroy(lease);
+    CHECK(aw_manager_unregister(manager, "model") == AW_BUSY);
+    CHECK(aw_manager_unload(manager, "model") == AW_OK);
+    CHECK(aw_manager_unregister(manager, "model") == AW_OK);
+    CHECK(aw_manager_unregister(manager, "model") == AW_UNKNOWN_RESOURCE);
+    aw_resource_state state = -1;
+    CHECK(aw_manager_get_state(manager, "model", &state) == AW_UNKNOWN_RESOURCE && state == 0);
+    aw_lease* missing = NULL;
+    CHECK(aw_manager_acquire(manager, "model", &missing) == AW_UNKNOWN_RESOURCE && !missing);
+    /* Re-register with a different context and estimate. */
+    const aw_resource_spec replacement = {"model", {20, 5, 5}, load_resource, destroy_resource, &b};
+    CHECK(aw_manager_register(manager, &replacement) == AW_OK);
+    aw_lease_destroy(acquire(manager, "model"));
+    aw_manager_destroy(manager);
+    CHECK(a.loads == 1 && a.destroys == 1 && b.loads == 1 && b.destroys == 1);
+}
+
 int main(int argc, char** argv) {
     const struct {
         const char* name;
@@ -282,7 +309,8 @@ int main(int argc, char** argv) {
                  {"c_api_load_failure", test_load_failure},
                  {"c_api_lease_lifetime", test_lease_lifetime},
                  {"c_api_descriptor_copy", test_descriptor_copy},
-                 {"c_api_trim", test_trim}};
+                 {"c_api_trim", test_trim},
+                 {"c_api_unregister", test_unregister}};
     CHECK(argc == 2);
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
         if (strcmp(argv[1], tests[i].name) == 0) {
