@@ -79,7 +79,8 @@ enum class ResidentMemorySource(internal val nativeValue: Int) {
     UNAVAILABLE(0),
     PROCESS_STATUS(1),
     SMAPS_ROLLUP(2),
-    MACH_TASK_INFO(3);
+    MACH_TASK_INFO(3),
+    WINDOWS_PROCESS_MEMORY(4);
 
     companion object {
         internal fun fromNative(value: Int): ResidentMemorySource =
@@ -190,11 +191,13 @@ data class PressureOptions(
     val lowHeadroomBytes: Long = 128L * 1024 * 1024,
     val maxSampleAgeMs: Int = 5_000,
     val trimOnCritical: Boolean = true,
+    val hysteresisBytes: Long = 0L,
 ) {
     init {
         require(safetyReserveBytes >= 0L) { "safetyReserveBytes must be non-negative" }
         require(lowHeadroomBytes >= 0L) { "lowHeadroomBytes must be non-negative" }
         require(maxSampleAgeMs > 0) { "maxSampleAgeMs must be positive" }
+        require(hysteresisBytes >= 0L) { "hysteresisBytes must be non-negative" }
     }
 }
 
@@ -216,6 +219,36 @@ data class SchedulerOptions(
         require(maxPendingTasks > 0) { "maxPendingTasks must be positive" }
     }
 }
+
+data class ResourceManagerStats(
+    val acquireHits: Long,
+    val acquireMisses: Long,
+    val loadsSucceeded: Long,
+    val loadsFailed: Long,
+    val evictionsLru: Long,
+    val evictionsManual: Long,
+    val evictionsTrim: Long,
+    val rejectionsBusy: Long,
+    val rejectionsBudget: Long,
+    val rejectionsPressure: Long,
+    val rejectionsUnknown: Long,
+)
+
+data class TaskSchedulerStats(
+    val submitted: Long,
+    val dispatched: Long,
+    val completed: Long,
+    val cancelled: Long,
+    val failed: Long,
+    val resourceUnavailable: Long,
+    val queueFull: Long,
+    val stopped: Long,
+    val pendingCurrent: Long,
+    val runningCurrent: Long,
+    val pendingPeak: Long,
+    val totalQueueWaitNs: Long,
+    val maxQueueWaitNs: Long,
+)
 
 data class CalibrationOptions(
     val metric: CalibrationMetric = CalibrationMetric.PSS,
@@ -259,6 +292,8 @@ internal object NativeDecoders {
     const val ADMISSION_SNAPSHOT_FIELDS = 3
     const val TASK_RESULT_FIELDS = 3
     const val CALIBRATION_RESULT_FIELDS = 9
+    const val MANAGER_STATS_FIELDS = 11
+    const val SCHEDULER_STATS_FIELDS = 13
 
     private fun decodeOptional(value: Long, present: Long): Long? =
         if (present != 0L) value else null
@@ -365,4 +400,36 @@ internal object NativeDecoders {
             recommended = recommended,
         )
     }
+
+    fun decodeManagerStats(raw: LongArray): ResourceManagerStats =
+        ResourceManagerStats(
+            acquireHits = raw[0],
+            acquireMisses = raw[1],
+            loadsSucceeded = raw[2],
+            loadsFailed = raw[3],
+            evictionsLru = raw[4],
+            evictionsManual = raw[5],
+            evictionsTrim = raw[6],
+            rejectionsBusy = raw[7],
+            rejectionsBudget = raw[8],
+            rejectionsPressure = raw[9],
+            rejectionsUnknown = raw[10],
+        )
+
+    fun decodeSchedulerStats(raw: LongArray): TaskSchedulerStats =
+        TaskSchedulerStats(
+            submitted = raw[0],
+            dispatched = raw[1],
+            completed = raw[2],
+            cancelled = raw[3],
+            failed = raw[4],
+            resourceUnavailable = raw[5],
+            queueFull = raw[6],
+            stopped = raw[7],
+            pendingCurrent = raw[8],
+            runningCurrent = raw[9],
+            pendingPeak = raw[10],
+            totalQueueWaitNs = raw[11],
+            maxQueueWaitNs = raw[12],
+        )
 }

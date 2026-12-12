@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -237,6 +238,43 @@ class AndroidMemoryTrimControllerTest {
             assertEquals(8L * 1024 * 1024, manager.memory().budgetBytes)
             assertTrue(controller.onAppForegrounded())
             assertEquals(64L * 1024 * 1024, manager.memory().budgetBytes)
+        }
+    }
+
+    @Test
+    fun trimControllerDelegatesToStatefulPressureControllerAndValidatesHysteresis() {
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            AllocWarden.createMemoryProbe().use { probe ->
+                // Hysteresis > 0 without an explicit MemoryPressureController must fail fast.
+                assertFailsWith<IllegalArgumentException> {
+                    AndroidMemoryTrimController(
+                        manager = manager,
+                        probe = probe,
+                        policy = TrimMemoryPolicy(
+                            pressureOptions = PressureOptions(hysteresisBytes = 512L * 1024),
+                        ),
+                    )
+                }
+
+                val opts = PressureOptions(
+                    safetyReserveBytes = 1024L * 1024,
+                    lowHeadroomBytes = 1024L * 1024,
+                    maxSampleAgeMs = 5_000,
+                    trimOnCritical = true,
+                    hysteresisBytes = 512L * 1024,
+                )
+                AllocWarden.createPressureController(opts).use { pressureCtrl ->
+                    val trimCtrl = AndroidMemoryTrimController(
+                        manager = manager,
+                        probe = probe,
+                        policy = TrimMemoryPolicy(pressureOptions = opts),
+                        pressureController = pressureCtrl,
+                    )
+                    val report = trimCtrl.onTrimMemory(TrimMemoryLevel.RUNNING_MODERATE.androidLevel)
+                    val pressureResult = assertNotNull(report.pressureResult)
+                    assertEquals(pressureResult.pressure, pressureCtrl.lastPressure())
+                }
+            }
         }
     }
 }

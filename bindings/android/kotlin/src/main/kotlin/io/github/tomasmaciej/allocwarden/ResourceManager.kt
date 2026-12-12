@@ -74,6 +74,14 @@ class ResourceManager internal constructor(
         checkStatus(status, "registerResource('$id')")
     }
 
+    fun unregister(id: String) {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeUnregisterResource(managerHandle, id)
+        }
+        checkStatus(status, "unregisterResource('$id')")
+    }
+
     fun <T : Any> acquire(id: String, type: Class<T>): ResourceLease<T> {
         require(id.isNotEmpty()) { "Resource id must not be empty" }
         val out = LongArray(1)
@@ -144,6 +152,29 @@ class ResourceManager internal constructor(
             )
         }
         checkStatus(status, "raiseResourceEstimate('$id')")
+    }
+
+    fun setEstimate(id: String, estimate: MemoryEstimate) {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeSetResourceEstimate(
+                managerHandle = managerHandle,
+                id = id,
+                residentBytes = estimate.residentBytes,
+                initializationExtraBytes = estimate.initializationExtraBytes,
+                workingExtraBytes = estimate.workingExtraBytes,
+            )
+        }
+        checkStatus(status, "setResourceEstimate('$id')")
+    }
+
+    fun stats(): ResourceManagerStats {
+        val out = LongArray(NativeDecoders.MANAGER_STATS_FIELDS)
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeGetManagerStats(managerHandle, out)
+        }
+        checkStatus(status, "getManagerStats")
+        return NativeDecoders.decodeManagerStats(out)
     }
 
     fun memory(): MemorySnapshot {
@@ -244,6 +275,8 @@ class ResourceManager internal constructor(
         }
         return TaskScheduler(schedulerHandle)
     }
+
+    internal fun <R> withNativeHandle(block: (Long) -> R): R = handle.use(block)
 
     override fun close() {
         handle.close()

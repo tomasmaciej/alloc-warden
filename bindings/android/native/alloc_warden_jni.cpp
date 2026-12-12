@@ -10,6 +10,8 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,9 @@ constexpr jsize kTaskResultArraySize = 3;
 constexpr jsize kCalibrationResultArraySize = 9;
 constexpr jsize kMemoryObservationArraySize = 15;
 constexpr jsize kPressureResultArraySize = 22;
+constexpr jsize kManagerStatsArraySize = 11;
+constexpr jsize kSchedulerStatsArraySize = 13;
+constexpr jsize kPressureStateArraySize = 1;
 
 // Memory observation layout returned by nativeSampleMemory / passed to nativeCalibrateMemory:
 // [timestamp_ns, rss_bytes, rss_present, pss_bytes, pss_present,
@@ -51,6 +56,16 @@ constexpr jsize kPressureResultArraySize = 22;
 // [error, has_observed, has_recommended,
 //  observed_resident, observed_init_extra, observed_working_extra,
 //  recommended_resident, recommended_init_extra, recommended_working_extra]
+//
+// Manager stats layout returned by nativeGetManagerStats:
+// [acquire_hits, acquire_misses, loads_succeeded, loads_failed,
+//  evictions_lru, evictions_manual, evictions_trim,
+//  rejections_busy, rejections_budget, rejections_pressure, rejections_unknown]
+//
+// Scheduler stats layout returned by nativeGetSchedulerStats:
+// [submitted, dispatched, completed, cancelled, failed, resource_unavailable,
+//  queue_full, stopped, pending_current, running_current, pending_peak,
+//  total_queue_wait_ns, max_queue_wait_ns]
 
 struct CachedJniMethods final {
     jclass resource_adapter_class = nullptr;
@@ -318,7 +333,7 @@ struct JniResourceContext final {
 
 struct JniManagerState final {
     std::mutex mutex;
-    std::vector<std::unique_ptr<JniResourceContext>> contexts;
+    std::unordered_map<std::string, std::unique_ptr<JniResourceContext>> contexts;
 };
 
 struct JniManagerHandle final {
@@ -476,6 +491,11 @@ bool encode_bytes(std::uint64_t value, jlong& output) noexcept {
     return true;
 }
 
+jlong encode_saturated_ns(std::uint64_t value) noexcept {
+    constexpr auto kMaxJlong = static_cast<std::uint64_t>(std::numeric_limits<jlong>::max());
+    return value > kMaxJlong ? std::numeric_limits<jlong>::max() : static_cast<jlong>(value);
+}
+
 bool encode_estimate_for_jlong(const aw_memory_estimate& estimate, jlong& out_resident,
                                jlong& out_init_extra, jlong& out_working_extra) noexcept {
     if (!encode_bytes(estimate.resident, out_resident) ||
@@ -524,6 +544,27 @@ bool encode_observation(const aw_memory_observation& observation,
     }
     output[13] = static_cast<jlong>(observation.resident_source);
     output[14] = static_cast<jlong>(observation.detail);
+    return true;
+}
+
+bool encode_pressure_result(const aw_pressure_result& result,
+                            std::array<jlong, kPressureResultArraySize>& values) noexcept {
+    values[0] = static_cast<jlong>(result.pressure);
+    if (!encode_bytes(result.observed_headroom, values[1]) ||
+        !encode_optional(result.admission.remaining, values[3], values[4]) ||
+        !encode_bytes(result.evicted, values[6])) {
+        return false;
+    }
+    values[2] = static_cast<jlong>(result.applied);
+    values[5] = static_cast<jlong>(result.admission.revision);
+
+    std::array<jlong, kMemoryObservationArraySize> observation_values{};
+    if (!encode_observation(result.observation, observation_values)) {
+        return false;
+    }
+    for (std::size_t index = 0; index < observation_values.size(); ++index) {
+        values[7 + index] = observation_values[index];
+    }
     return true;
 }
 
@@ -1010,21 +1051,102 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
     }
 
     std::array<jlong, kPressureResultArraySize> values{};
-    values[0] = static_cast<jlong>(result.pressure);
-    if (!encode_bytes(result.observed_headroom, values[1]) ||
-        !encode_optional(result.admission.remaining, values[3], values[4]) ||
-        !encode_bytes(result.evicted, values[6])) {
+    if (!encode_pressure_result(result, values)) {
         return AW_INTERNAL_ERROR;
     }
-    values[2] = static_cast<jlong>(result.applied);
-    values[5] = static_cast<jlong>(result.admission.revision);
+    return write_values(env, out_result, values) ? AW_OK : AW_INTERNAL_ERROR;
+}
 
-    std::array<jlong, kMemoryObservationArraySize> observation_values{};
-    if (!encode_observation(result.observation, observation_values)) {
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeCreatePressureController(
+    JNIEnv* env, jclass, jlong safety_reserve, jlong low_headroom, jlong hysteresis,
+    jint max_sample_age_ms, jboolean trim_on_critical, jlongArray out_handle) {
+    if (!has_capacity(env, out_handle, kHandleArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kHandleArraySize>(env, out_handle)) {
         return AW_INTERNAL_ERROR;
     }
-    for (std::size_t index = 0; index < observation_values.size(); ++index) {
-        values[7 + index] = observation_values[index];
+    if (safety_reserve < 0 || low_headroom < 0 || hysteresis < 0 || max_sample_age_ms <= 0 ||
+        (trim_on_critical != JNI_FALSE && trim_on_critical != JNI_TRUE)) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    const aw_pressure_controller_options options{
+        static_cast<std::uint64_t>(safety_reserve), static_cast<std::uint64_t>(low_headroom),
+        static_cast<std::uint64_t>(hysteresis),     static_cast<std::uint32_t>(max_sample_age_ms),
+        trim_on_critical == JNI_TRUE ? 1u : 0u,
+    };
+    aw_pressure_controller* controller = nullptr;
+    const auto status = aw_pressure_controller_create(&options, &controller);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+    if (!write_values(env, out_handle, std::array<jlong, 1>{to_handle(controller)})) {
+        aw_pressure_controller_destroy(controller);
+        return AW_INTERNAL_ERROR;
+    }
+    return AW_OK;
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeDestroyPressureController(
+    JNIEnv*, jclass, jlong controller_handle) {
+    aw_pressure_controller_destroy(from_handle<aw_pressure_controller>(controller_handle));
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativePressureControllerLastPressure(
+    JNIEnv* env, jclass, jlong controller_handle, jintArray out_pressure) {
+    if (!has_capacity(env, out_pressure, kPressureStateArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_int_values<kPressureStateArraySize>(env, out_pressure)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* controller = from_handle<aw_pressure_controller>(controller_handle);
+    if (controller == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    aw_memory_pressure pressure = AW_PRESSURE_UNKNOWN;
+    const auto status = aw_pressure_controller_last_pressure(controller, &pressure);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+    return write_int_values(env, out_pressure, std::array<jint, 1>{static_cast<jint>(pressure)})
+               ? AW_OK
+               : AW_INTERNAL_ERROR;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativePressureControllerRefresh(
+    JNIEnv* env, jclass, jlong controller_handle, jlong manager_handle, jlong probe_handle,
+    jlongArray out_result) {
+    if (!has_capacity(env, out_result, kPressureResultArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kPressureResultArraySize>(env, out_result)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* controller = from_handle<aw_pressure_controller>(controller_handle);
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    auto* probe = from_handle<aw_memory_probe>(probe_handle);
+    if (controller == nullptr || manager_wrapper == nullptr ||
+        manager_wrapper->manager == nullptr || probe == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    aw_pressure_result result{};
+    const auto status =
+        aw_pressure_controller_refresh(controller, manager_wrapper->manager, probe, &result);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    std::array<jlong, kPressureResultArraySize> values{};
+    if (!encode_pressure_result(result, values)) {
+        return AW_INTERNAL_ERROR;
     }
     return write_values(env, out_result, values) ? AW_OK : AW_INTERNAL_ERROR;
 }
@@ -1126,56 +1248,99 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
         return AW_OUT_OF_MEMORY;
     }
 
-    JniResourceContext* raw_ctx = nullptr;
+    std::unique_ptr<JniResourceContext> ctx;
+    std::string key;
     try {
-        auto ctx = std::make_unique<JniResourceContext>();
+        ctx = std::make_unique<JniResourceContext>();
         ctx->vm = vm;
         ctx->adapter_ref = adapter_ref;
         ctx->load_method = load_method;
         ctx->destroy_method = destroy_method;
-        raw_ctx = ctx.get();
-
-        std::lock_guard lock(manager_wrapper->state->mutex);
-        manager_wrapper->state->contexts.push_back(std::move(ctx));
+        key = id_utf.get();
     } catch (const std::bad_alloc&) {
-        if (raw_ctx == nullptr) {
+        if (!ctx) {
             env->DeleteGlobalRef(adapter_ref);
         }
         return AW_OUT_OF_MEMORY;
     } catch (...) {
-        if (raw_ctx == nullptr) {
+        if (!ctx) {
             env->DeleteGlobalRef(adapter_ref);
         }
         return AW_INTERNAL_ERROR;
     }
 
-    const aw_resource_spec spec{
-        id_utf.get(),
-        {static_cast<std::uint64_t>(resident_bytes),
-         static_cast<std::uint64_t>(initialization_extra_bytes),
-         static_cast<std::uint64_t>(working_extra_bytes)},
-        jni_resource_load,
-        jni_resource_destroy,
-        raw_ctx,
-    };
+    aw_status status = AW_OK;
+    std::unique_ptr<JniResourceContext> discarded;
+    try {
+        std::lock_guard lock(manager_wrapper->state->mutex);
+        auto [it, inserted] = manager_wrapper->state->contexts.try_emplace(std::move(key), nullptr);
+        if (!inserted) {
+            // Destroy ctx outside state->mutex.
+            discarded = std::move(ctx);
+            status = AW_ALREADY_REGISTERED;
+        } else {
+            JniResourceContext* raw_ctx = ctx.get();
+            it->second = std::move(ctx);
+            const aw_resource_spec spec{
+                id_utf.get(),
+                {static_cast<std::uint64_t>(resident_bytes),
+                 static_cast<std::uint64_t>(initialization_extra_bytes),
+                 static_cast<std::uint64_t>(working_extra_bytes)},
+                jni_resource_load,
+                jni_resource_destroy,
+                raw_ctx,
+            };
+            status = aw_manager_register(manager_wrapper->manager, &spec);
+            if (status != AW_OK) {
+                discarded = std::move(it->second);
+                manager_wrapper->state->contexts.erase(it);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        return AW_INTERNAL_ERROR;
+    }
+    return static_cast<jint>(status);
+}
 
-    const auto status = aw_manager_register(manager_wrapper->manager, &spec);
-    if (status != AW_OK) {
-        std::unique_ptr<JniResourceContext> discarded;
-        {
-            std::lock_guard lock(manager_wrapper->state->mutex);
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeUnregisterResource(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id) {
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr ||
+        manager_wrapper->state == nullptr || id == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    std::string key;
+    try {
+        key = id_utf.get();
+    } catch (const std::bad_alloc&) {
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        return AW_INTERNAL_ERROR;
+    }
+
+    std::unique_ptr<JniResourceContext> removed;
+    aw_status status = AW_OK;
+    {
+        std::lock_guard lock(manager_wrapper->state->mutex);
+        status = aw_manager_unregister(manager_wrapper->manager, id_utf.get());
+        if (status == AW_OK) {
             auto& contexts = manager_wrapper->state->contexts;
-            const auto it =
-                std::find_if(contexts.begin(), contexts.end(),
-                             [raw_ctx](const std::unique_ptr<JniResourceContext>& entry) {
-                                 return entry.get() == raw_ctx;
-                             });
+            const auto it = contexts.find(key);
             if (it != contexts.end()) {
-                discarded = std::move(*it);
+                removed = std::move(it->second);
                 contexts.erase(it);
             }
         }
     }
+    // Destroy removed JniResourceContext (DeleteGlobalRef) outside state->mutex.
     return static_cast<jint>(status);
 }
 
@@ -1392,6 +1557,83 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeRaiseResourceEstimate(
         aw_manager_raise_estimate(manager_wrapper->manager, id_utf.get(), minimum));
 }
 
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSetResourceEstimate(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jlong resident_bytes,
+    jlong initialization_extra_bytes, jlong working_extra_bytes) {
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr ||
+        manager_wrapper->state == nullptr || id == nullptr || resident_bytes < 0 ||
+        initialization_extra_bytes < 0 || working_extra_bytes < 0) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    const aw_memory_estimate estimate{
+        static_cast<std::uint64_t>(resident_bytes),
+        static_cast<std::uint64_t>(initialization_extra_bytes),
+        static_cast<std::uint64_t>(working_extra_bytes),
+    };
+
+    std::lock_guard lock(manager_wrapper->state->mutex);
+    aw_resource_state state = AW_RESOURCE_UNLOADED;
+    const auto state_status = aw_manager_get_state(manager_wrapper->manager, id_utf.get(), &state);
+    if (state_status != AW_OK) {
+        return static_cast<jint>(state_status);
+    }
+    if (state != AW_RESOURCE_UNLOADED) {
+        return AW_BUSY;
+    }
+    jlong check_resident = 0;
+    jlong check_init = 0;
+    jlong check_working = 0;
+    if (!encode_estimate_for_jlong(estimate, check_resident, check_init, check_working)) {
+        return AW_ESTIMATE_REJECTED;
+    }
+    return static_cast<jint>(
+        aw_manager_set_estimate(manager_wrapper->manager, id_utf.get(), estimate));
+}
+
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeGetManagerStats(
+    JNIEnv* env, jclass, jlong manager_handle, jlongArray out_stats) {
+    if (!has_capacity(env, out_stats, kManagerStatsArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kManagerStatsArraySize>(env, out_stats)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    aw_manager_stats stats{};
+    const auto status = aw_manager_get_stats(manager_wrapper->manager, &stats);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    std::array<jlong, kManagerStatsArraySize> values{};
+    if (!encode_bytes(stats.acquire_hits, values[0]) ||
+        !encode_bytes(stats.acquire_misses, values[1]) ||
+        !encode_bytes(stats.loads_succeeded, values[2]) ||
+        !encode_bytes(stats.loads_failed, values[3]) ||
+        !encode_bytes(stats.evictions_lru, values[4]) ||
+        !encode_bytes(stats.evictions_manual, values[5]) ||
+        !encode_bytes(stats.evictions_trim, values[6]) ||
+        !encode_bytes(stats.rejections_busy, values[7]) ||
+        !encode_bytes(stats.rejections_budget, values[8]) ||
+        !encode_bytes(stats.rejections_pressure, values[9]) ||
+        !encode_bytes(stats.rejections_unknown, values[10])) {
+        return AW_INTERNAL_ERROR;
+    }
+    return write_values(env, out_stats, values) ? AW_OK : AW_INTERNAL_ERROR;
+}
+
 JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeGetAdmission(
     JNIEnv* env, jclass, jlong manager_handle, jlongArray out_snapshot) {
     if (!has_capacity(env, out_snapshot, kAdmissionSnapshotArraySize)) {
@@ -1512,6 +1754,41 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSchedulerRequestStop(
         return AW_INVALID_ARGUMENT;
     }
     return static_cast<jint>(aw_scheduler_request_stop(scheduler_wrapper->scheduler));
+}
+
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeGetSchedulerStats(
+    JNIEnv* env, jclass, jlong scheduler_handle, jlongArray out_stats) {
+    if (!has_capacity(env, out_stats, kSchedulerStatsArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kSchedulerStatsArraySize>(env, out_stats)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* scheduler_wrapper = from_handle<JniSchedulerHandle>(scheduler_handle);
+    if (scheduler_wrapper == nullptr || scheduler_wrapper->scheduler == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    aw_scheduler_stats stats{};
+    const auto status = aw_scheduler_get_stats(scheduler_wrapper->scheduler, &stats);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    std::array<jlong, kSchedulerStatsArraySize> values{};
+    if (!encode_bytes(stats.submitted, values[0]) || !encode_bytes(stats.dispatched, values[1]) ||
+        !encode_bytes(stats.completed, values[2]) || !encode_bytes(stats.cancelled, values[3]) ||
+        !encode_bytes(stats.failed, values[4]) ||
+        !encode_bytes(stats.resource_unavailable, values[5]) ||
+        !encode_bytes(stats.queue_full, values[6]) || !encode_bytes(stats.stopped, values[7]) ||
+        !encode_bytes(stats.pending_current, values[8]) ||
+        !encode_bytes(stats.running_current, values[9]) ||
+        !encode_bytes(stats.pending_peak, values[10])) {
+        return AW_INTERNAL_ERROR;
+    }
+    values[11] = encode_saturated_ns(stats.total_queue_wait_ns);
+    values[12] = encode_saturated_ns(stats.max_queue_wait_ns);
+    return write_values(env, out_stats, values) ? AW_OK : AW_INTERNAL_ERROR;
 }
 
 JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSchedulerSubmit(

@@ -329,4 +329,119 @@ class AllocWardenKotlinTest {
             assertEquals(AllocWardenStatus.INVALID_ARGUMENT, nulEx.status)
         }
     }
+
+    @Test
+    fun unregisterSetEstimateAndManagerStatsWorkEndToEnd() {
+        val destroys = AtomicInteger(0)
+        AllocWarden.createManager(4L * 1024 * 1024, EvictionPolicy.LRU).use { manager ->
+            manager.register(
+                id = "model",
+                estimate = MemoryEstimate(residentBytes = 2L * 1024 * 1024, workingExtraBytes = 512L * 1024),
+                load = { DummyModel("v1") },
+                destroy = { destroys.incrementAndGet() },
+            )
+            manager.register(
+                id = "bad",
+                estimate = MemoryEstimate(residentBytes = 64L * 1024),
+                load = { error("boom") },
+                destroy = {},
+            )
+
+            // setEstimate can lower and raise unloaded resources.
+            val lowered = MemoryEstimate(
+                residentBytes = 1024L * 1024,
+                initializationExtraBytes = 128L * 1024,
+                workingExtraBytes = 64L * 1024,
+            )
+            manager.setEstimate("model", lowered)
+            assertEquals(lowered, manager.estimate("model"))
+
+            // First acquire (miss + load), then warm hit, then Busy check on unregister/setEstimate.
+            manager.useLease<DummyModel, Unit>("model") { model ->
+                assertEquals("v1", model.name)
+                val busyUnreg = assertFailsWith<AllocWardenException> { manager.unregister("model") }
+                assertEquals(AllocWardenStatus.BUSY, busyUnreg.status)
+                val busySet = assertFailsWith<AllocWardenException> {
+                    manager.setEstimate("model", MemoryEstimate(residentBytes = 512L * 1024))
+                }
+                assertEquals(AllocWardenStatus.BUSY, busySet.status)
+            }
+            manager.useLease<DummyModel, Unit>("model") { model ->
+                assertEquals("v1", model.name)
+            }
+
+            // Ready (idle) resource also rejects unregister and setEstimate.
+            assertEquals(
+                AllocWardenStatus.BUSY,
+                assertFailsWith<AllocWardenException> { manager.unregister("model") }.status,
+            )
+            assertEquals(
+                AllocWardenStatus.BUSY,
+                assertFailsWith<AllocWardenException> {
+                    manager.setEstimate("model", MemoryEstimate(residentBytes = 512L * 1024))
+                }.status,
+            )
+
+            // Load failure increments loadsFailed and acquireMisses.
+            assertEquals(
+                AllocWardenStatus.LOAD_FAILED,
+                assertFailsWith<AllocWardenException> { manager.acquire<DummyModel>("bad") }.status,
+            )
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> { manager.acquire<DummyModel>("missing") }.status,
+            )
+
+            // Unload then unregister and re-register the same ID cleanly.
+            manager.unload("model")
+            assertEquals(1, destroys.get())
+            manager.unregister("model")
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> { manager.state("model") }.status,
+            )
+
+            manager.register(
+                id = "model",
+                estimate = MemoryEstimate(residentBytes = 512L * 1024),
+                load = { DummyModel("v2") },
+                destroy = { destroys.incrementAndGet() },
+            )
+            manager.useLease<DummyModel, Unit>("model") { model ->
+                assertEquals("v2", model.name)
+            }
+            assertEquals(1L, manager.trimIdle())
+            assertEquals(2, destroys.get())
+
+            val stats = manager.stats()
+            assertEquals(1L, stats.acquireHits)
+            assertEquals(3L, stats.acquireMisses)
+            assertEquals(2L, stats.loadsSucceeded)
+            assertEquals(1L, stats.loadsFailed)
+            assertEquals(1L, stats.evictionsManual)
+            assertEquals(1L, stats.evictionsTrim)
+            assertEquals(1L, stats.rejectionsUnknown)
+        }
+    }
+
+    @Test
+    fun statefulMemoryPressureControllerRefreshesAndTracksLastPressure() {
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            AllocWarden.createMemoryProbe().use { probe ->
+                val options = PressureOptions(
+                    safetyReserveBytes = 1024L * 1024,
+                    lowHeadroomBytes = 1024L * 1024,
+                    maxSampleAgeMs = 5_000,
+                    trimOnCritical = false,
+                    hysteresisBytes = 512L * 1024,
+                )
+                AllocWarden.createPressureController(options).use { controller ->
+                    assertEquals(MemoryPressure.UNKNOWN, controller.lastPressure())
+                    val result = controller.refresh(manager, probe)
+                    assertTrue(result.applied)
+                    assertEquals(result.pressure, controller.lastPressure())
+                }
+            }
+        }
+    }
 }

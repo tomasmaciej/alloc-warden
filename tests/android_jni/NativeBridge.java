@@ -26,6 +26,21 @@ public final class NativeBridge {
                                                     int maxSampleAgeMs, boolean trimOnCritical,
                                                     long[] outResult);
 
+    public static native int nativeCreatePressureController(long safetyReserve, long lowHeadroom,
+                                                             long hysteresis, int maxSampleAgeMs,
+                                                             boolean trimOnCritical,
+                                                             long[] outHandle);
+
+    public static native void nativeDestroyPressureController(long controllerHandle);
+
+    public static native int nativePressureControllerLastPressure(long controllerHandle,
+                                                                   int[] outPressure);
+
+    public static native int nativePressureControllerRefresh(long controllerHandle,
+                                                              long managerHandle,
+                                                              long probeHandle,
+                                                              long[] outResult);
+
     public static native int nativeGetMemory(long managerHandle, long[] outSnapshot);
 
     public static native int nativeSetBudget(long managerHandle, long budgetBytes);
@@ -37,6 +52,8 @@ public final class NativeBridge {
                                                      long initializationExtraBytes,
                                                      long workingExtraBytes,
                                                      Object lifecycleAdapter);
+
+    public static native int nativeUnregisterResource(long managerHandle, String id);
 
     public static native int nativeAcquireResource(long managerHandle, String id,
                                                     long[] outLeaseHandle);
@@ -58,6 +75,13 @@ public final class NativeBridge {
                                                           long initializationExtraBytes,
                                                           long workingExtraBytes);
 
+    public static native int nativeSetResourceEstimate(long managerHandle, String id,
+                                                        long residentBytes,
+                                                        long initializationExtraBytes,
+                                                        long workingExtraBytes);
+
+    public static native int nativeGetManagerStats(long managerHandle, long[] outStats);
+
     public static native int nativeGetAdmission(long managerHandle, long[] outSnapshot);
 
     public static native int nativeUpdateAdmission(long managerHandle, long expectedRevision,
@@ -71,6 +95,8 @@ public final class NativeBridge {
     public static native void nativeDestroyScheduler(long schedulerHandle);
 
     public static native int nativeSchedulerRequestStop(long schedulerHandle);
+
+    public static native int nativeGetSchedulerStats(long schedulerHandle, long[] outStats);
 
     public static native int nativeSchedulerSubmit(long schedulerHandle, String id, int priority,
                                                     Object taskCallback, long[] outTaskHandle);
