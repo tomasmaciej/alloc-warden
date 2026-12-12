@@ -1579,15 +1579,6 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSetResourceEstimate(
         static_cast<std::uint64_t>(working_extra_bytes),
     };
 
-    std::lock_guard lock(manager_wrapper->state->mutex);
-    aw_resource_state state = AW_RESOURCE_UNLOADED;
-    const auto state_status = aw_manager_get_state(manager_wrapper->manager, id_utf.get(), &state);
-    if (state_status != AW_OK) {
-        return static_cast<jint>(state_status);
-    }
-    if (state != AW_RESOURCE_UNLOADED) {
-        return AW_BUSY;
-    }
     jlong check_resident = 0;
     jlong check_init = 0;
     jlong check_working = 0;

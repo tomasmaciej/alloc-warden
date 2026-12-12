@@ -186,7 +186,7 @@ data class MemoryObservation(
     val detail: MemoryDetail,
 )
 
-data class PressureOptions(
+data class PressureOptions @JvmOverloads constructor(
     val safetyReserveBytes: Long = 256L * 1024 * 1024,
     val lowHeadroomBytes: Long = 128L * 1024 * 1024,
     val maxSampleAgeMs: Int = 5_000,

@@ -241,6 +241,9 @@ class ResourceManager internal constructor(
         probe: MemoryProbe,
         options: PressureOptions = PressureOptions(),
     ): PressureResult {
+        require(options.hysteresisBytes == 0L) {
+            "Use AllocWarden.createPressureController(options) when hysteresisBytes > 0"
+        }
         val out = LongArray(NativeDecoders.PRESSURE_RESULT_FIELDS)
         val status = handle.use { managerHandle ->
             probe.withNativeHandle { probeHandle ->

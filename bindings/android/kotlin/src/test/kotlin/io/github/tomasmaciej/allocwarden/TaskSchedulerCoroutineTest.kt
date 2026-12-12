@@ -388,12 +388,42 @@ class TaskSchedulerCoroutineTest {
                 load = { FakeEngine("stats") },
                 destroy = {},
             )
-            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 4))
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 2))
                 .use { scheduler ->
-                    val ok = scheduler.execute<FakeEngine, String>("llm") { engine, _ ->
+                    val blockerStarted = CountDownLatch(1)
+                    val releaseBlocker = CountDownLatch(1)
+
+                    val blocker = scheduler.submit<FakeEngine, String>("llm") { engine, _ ->
+                        blockerStarted.countDown()
+                        releaseBlocker.await(5, TimeUnit.SECONDS)
                         engine.tag
                     }
-                    assertTrue(ok is TaskOutcome.Completed)
+                    assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+
+                    // Fill pending queue (2) and trigger QueueFull (3rd pending).
+                    val queuedCancel = scheduler.submit<FakeEngine, String>("llm", TaskPriority.LOW) { engine, _ ->
+                        engine.tag
+                    }
+                    val queuedRun = scheduler.submit<FakeEngine, String>("llm", TaskPriority.HIGH) { engine, _ ->
+                        engine.tag
+                    }
+                    val overflow = scheduler.submit<FakeEngine, String>("llm") { engine, _ ->
+                        engine.tag
+                    }
+                    assertTrue(overflow.await() is TaskOutcome.QueueFull)
+                    overflow.close()
+
+                    // Cancel queued task and wait briefly so queuedRun accumulates queue wait time.
+                    assertTrue(queuedCancel.cancel())
+                    assertTrue(queuedCancel.await() is TaskOutcome.Cancelled)
+                    queuedCancel.close()
+                    Thread.sleep(5)
+
+                    releaseBlocker.countDown()
+                    assertTrue(blocker.await() is TaskOutcome.Completed)
+                    assertTrue(queuedRun.await() is TaskOutcome.Completed)
+                    blocker.close()
+                    queuedRun.close()
 
                     val missing = scheduler.execute<FakeEngine, String>("missing") { engine, _ ->
                         engine.tag
@@ -405,22 +435,39 @@ class TaskSchedulerCoroutineTest {
                     }
                     assertTrue(failed is TaskOutcome.Failed)
 
+                    // Cancel a running task via requestStop().
+                    val runningStarted = CountDownLatch(1)
+                    val runningStop = CountDownLatch(1)
+                    val running = scheduler.submit<FakeEngine, String>("llm") { engine, stop ->
+                        stop.registerCallback { runningStop.countDown() }.use {
+                            runningStarted.countDown()
+                            runningStop.await(5, TimeUnit.SECONDS)
+                        }
+                        engine.tag
+                    }
+                    assertTrue(runningStarted.await(5, TimeUnit.SECONDS))
                     scheduler.requestStop()
+                    assertTrue(running.await() is TaskOutcome.Cancelled)
+                    running.close()
+
                     val stopped = scheduler.execute<FakeEngine, String>("llm") { engine, _ ->
                         engine.tag
                     }
                     assertTrue(stopped is TaskOutcome.Stopped)
 
                     val stats = scheduler.stats()
-                    assertEquals(4L, stats.submitted)
-                    assertEquals(3L, stats.dispatched)
-                    assertEquals(1L, stats.completed)
+                    assertEquals(8L, stats.submitted)
+                    assertEquals(5L, stats.dispatched)
+                    assertEquals(2L, stats.completed)
+                    assertEquals(2L, stats.cancelled)
                     assertEquals(1L, stats.resourceUnavailable)
                     assertEquals(1L, stats.failed)
+                    assertEquals(1L, stats.queueFull)
                     assertEquals(1L, stats.stopped)
-                    assertEquals(0L, stats.cancelled)
                     assertEquals(0L, stats.pendingCurrent)
                     assertEquals(0L, stats.runningCurrent)
+                    assertEquals(2L, stats.pendingPeak)
+                    assertTrue(stats.maxQueueWaitNs > 0L)
                     assertTrue(stats.totalQueueWaitNs >= stats.maxQueueWaitNs)
                 }
         }
