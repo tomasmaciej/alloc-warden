@@ -157,6 +157,7 @@ public enum ResidentMemorySource: Int32, CaseIterable, Sendable, Equatable, Hash
     case processStatus = 1
     case smapsRollup = 2
     case machTaskInfo = 3
+    case windowsProcessMemory = 4
 
     internal static func fromNative(_ value: Int32) throws -> ResidentMemorySource {
         guard let source = ResidentMemorySource(rawValue: value) else {
@@ -394,25 +395,29 @@ public struct MemoryObservation: Sendable, Equatable, Hashable {
     }
 }
 
-/// Configuration for `ResourceManager.refreshPressure(probe:options:)`.
+/// Configuration for `ResourceManager.refreshPressure(probe:options:)` and
+/// `AllocWarden.createPressureController(options:)`.
 public struct PressureOptions: Sendable, Equatable, Hashable {
     public let safetyReserveBytes: UInt64
     public let lowHeadroomBytes: UInt64
     public let maxSampleAgeMs: UInt32
     public let trimOnCritical: Bool
+    public let hysteresisBytes: UInt64
 
     public static let `default` = PressureOptions(
         uncheckedSafetyReserveBytes: 256 * 1024 * 1024,
         lowHeadroomBytes: 128 * 1024 * 1024,
         maxSampleAgeMs: 5_000,
-        trimOnCritical: true
+        trimOnCritical: true,
+        hysteresisBytes: 0
     )
 
     public init(
         safetyReserveBytes: UInt64 = 256 * 1024 * 1024,
         lowHeadroomBytes: UInt64 = 128 * 1024 * 1024,
         maxSampleAgeMs: UInt32 = 5_000,
-        trimOnCritical: Bool = true
+        trimOnCritical: Bool = true,
+        hysteresisBytes: UInt64 = 0
     ) throws {
         guard maxSampleAgeMs > 0 else {
             throw AllocWardenError.invalidArgument("maxSampleAgeMs must be positive")
@@ -421,24 +426,37 @@ public struct PressureOptions: Sendable, Equatable, Hashable {
         self.lowHeadroomBytes = lowHeadroomBytes
         self.maxSampleAgeMs = maxSampleAgeMs
         self.trimOnCritical = trimOnCritical
+        self.hysteresisBytes = hysteresisBytes
     }
 
     internal init(
         uncheckedSafetyReserveBytes: UInt64,
         lowHeadroomBytes: UInt64,
         maxSampleAgeMs: UInt32,
-        trimOnCritical: Bool
+        trimOnCritical: Bool,
+        hysteresisBytes: UInt64 = 0
     ) {
         self.safetyReserveBytes = uncheckedSafetyReserveBytes
         self.lowHeadroomBytes = lowHeadroomBytes
         self.maxSampleAgeMs = maxSampleAgeMs
         self.trimOnCritical = trimOnCritical
+        self.hysteresisBytes = hysteresisBytes
     }
 
     internal var cValue: aw_pressure_options {
         var raw = aw_pressure_options()
         raw.safety_reserve = safetyReserveBytes
         raw.low_headroom = lowHeadroomBytes
+        raw.max_sample_age_ms = maxSampleAgeMs
+        raw.trim_on_critical = trimOnCritical ? 1 : 0
+        return raw
+    }
+
+    internal var controllerCValue: aw_pressure_controller_options {
+        var raw = aw_pressure_controller_options()
+        raw.safety_reserve = safetyReserveBytes
+        raw.low_headroom = lowHeadroomBytes
+        raw.hysteresis = hysteresisBytes
         raw.max_sample_age_ms = maxSampleAgeMs
         raw.trim_on_critical = trimOnCritical ? 1 : 0
         return raw
@@ -512,6 +530,124 @@ public struct SchedulerOptions: Sendable, Equatable, Hashable {
         raw.max_concurrent_tasks = maxConcurrentTasks
         raw.max_pending_tasks = maxPendingTasks
         return raw
+    }
+}
+
+/// Lifetime resource manager counters captured consistently under the manager lock.
+public struct ResourceManagerStats: Sendable, Equatable, Hashable {
+    public let acquireHits: UInt64
+    public let acquireMisses: UInt64
+    public let loadsSucceeded: UInt64
+    public let loadsFailed: UInt64
+    public let evictionsLRU: UInt64
+    public let evictionsManual: UInt64
+    public let evictionsTrim: UInt64
+    public let rejectionsBusy: UInt64
+    public let rejectionsBudget: UInt64
+    public let rejectionsPressure: UInt64
+    public let rejectionsUnknown: UInt64
+
+    public init(
+        acquireHits: UInt64,
+        acquireMisses: UInt64,
+        loadsSucceeded: UInt64,
+        loadsFailed: UInt64,
+        evictionsLRU: UInt64,
+        evictionsManual: UInt64,
+        evictionsTrim: UInt64,
+        rejectionsBusy: UInt64,
+        rejectionsBudget: UInt64,
+        rejectionsPressure: UInt64,
+        rejectionsUnknown: UInt64
+    ) {
+        self.acquireHits = acquireHits
+        self.acquireMisses = acquireMisses
+        self.loadsSucceeded = loadsSucceeded
+        self.loadsFailed = loadsFailed
+        self.evictionsLRU = evictionsLRU
+        self.evictionsManual = evictionsManual
+        self.evictionsTrim = evictionsTrim
+        self.rejectionsBusy = rejectionsBusy
+        self.rejectionsBudget = rejectionsBudget
+        self.rejectionsPressure = rejectionsPressure
+        self.rejectionsUnknown = rejectionsUnknown
+    }
+
+    internal init(cValue: aw_manager_stats) {
+        self.acquireHits = cValue.acquire_hits
+        self.acquireMisses = cValue.acquire_misses
+        self.loadsSucceeded = cValue.loads_succeeded
+        self.loadsFailed = cValue.loads_failed
+        self.evictionsLRU = cValue.evictions_lru
+        self.evictionsManual = cValue.evictions_manual
+        self.evictionsTrim = cValue.evictions_trim
+        self.rejectionsBusy = cValue.rejections_busy
+        self.rejectionsBudget = cValue.rejections_budget
+        self.rejectionsPressure = cValue.rejections_pressure
+        self.rejectionsUnknown = cValue.rejections_unknown
+    }
+}
+
+/// Lifetime scheduler counters and live queue gauges captured atomically.
+public struct TaskSchedulerStats: Sendable, Equatable, Hashable {
+    public let submitted: UInt64
+    public let dispatched: UInt64
+    public let completed: UInt64
+    public let cancelled: UInt64
+    public let failed: UInt64
+    public let resourceUnavailable: UInt64
+    public let queueFull: UInt64
+    public let stopped: UInt64
+    public let pendingCurrent: UInt64
+    public let runningCurrent: UInt64
+    public let pendingPeak: UInt64
+    public let totalQueueWaitNs: UInt64
+    public let maxQueueWaitNs: UInt64
+
+    public init(
+        submitted: UInt64,
+        dispatched: UInt64,
+        completed: UInt64,
+        cancelled: UInt64,
+        failed: UInt64,
+        resourceUnavailable: UInt64,
+        queueFull: UInt64,
+        stopped: UInt64,
+        pendingCurrent: UInt64,
+        runningCurrent: UInt64,
+        pendingPeak: UInt64,
+        totalQueueWaitNs: UInt64,
+        maxQueueWaitNs: UInt64
+    ) {
+        self.submitted = submitted
+        self.dispatched = dispatched
+        self.completed = completed
+        self.cancelled = cancelled
+        self.failed = failed
+        self.resourceUnavailable = resourceUnavailable
+        self.queueFull = queueFull
+        self.stopped = stopped
+        self.pendingCurrent = pendingCurrent
+        self.runningCurrent = runningCurrent
+        self.pendingPeak = pendingPeak
+        self.totalQueueWaitNs = totalQueueWaitNs
+        self.maxQueueWaitNs = maxQueueWaitNs
+    }
+
+    internal init(cValue: aw_scheduler_stats) {
+        self.submitted = cValue.submitted
+        self.dispatched = cValue.dispatched
+        self.completed = cValue.completed
+        self.cancelled = cValue.cancelled
+        self.failed = cValue.failed
+        self.resourceUnavailable = cValue.resource_unavailable
+        self.queueFull = cValue.queue_full
+        self.stopped = cValue.stopped
+        self.pendingCurrent = cValue.pending_current
+        self.runningCurrent = cValue.running_current
+        self.pendingPeak = cValue.pending_peak
+        self.totalQueueWaitNs = cValue.total_queue_wait_ns
+        self.maxQueueWaitNs = cValue.max_queue_wait_ns
     }
 }
 

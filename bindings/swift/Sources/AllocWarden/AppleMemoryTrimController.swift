@@ -69,11 +69,25 @@ public struct AppleMemoryReport: Sendable, Equatable, Hashable {
 
 /// Coordinates memory pressure refreshes, idle evictions, and background/foreground budget
 /// transitions for a `ResourceManager` on Apple platforms.
+///
+/// When created with an explicit `pressureController` (via
+/// `init(manager:probe:policy:pressureController:)`):
+/// - `pressureController.options` (including `trimOnCritical` and `hysteresisBytes`) take
+///   precedence over `policy.pressureOptions`.
+/// - Lifecycle ownership of `pressureController` remains with the caller (this controller does
+///   not close it).
+///
+/// When created without an explicit `pressureController` and `probe != nil`:
+/// - If `policy.pressureOptions.hysteresisBytes > 0`, an internal `MemoryPressureController` is
+///   created lazily on first refresh and released deterministically on `deinit`.
+/// - Otherwise, stateless `manager.refreshPressure(probe:options:)` is used.
 public final class AppleMemoryTrimController: @unchecked Sendable {
     private let manager: ResourceManager
     private let probe: MemoryProbe?
     private let policy: AppleMemoryPolicy
+    private let externalPressureController: MemoryPressureController?
     private let stateLock = NSLock()
+    private var ownedPressureController: MemoryPressureController?
     private var foregroundBudgetBytes: UInt64?
     private var isBackgrounded: Bool = false
     private var transitionEpoch: UInt64 = 0
@@ -86,6 +100,19 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
         self.manager = manager
         self.probe = probe
         self.policy = policy
+        self.externalPressureController = nil
+    }
+
+    public init(
+        manager: ResourceManager,
+        probe: MemoryProbe,
+        policy: AppleMemoryPolicy = .default,
+        pressureController: MemoryPressureController
+    ) {
+        self.manager = manager
+        self.probe = probe
+        self.policy = policy
+        self.externalPressureController = pressureController
     }
 
     @discardableResult
@@ -112,20 +139,29 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
             stateLock.unlock()
         }
 
+        let activeController: MemoryPressureController?
         let pressureResult: PressureResult?
         if let activeProbe = probe, shouldRefresh {
-            pressureResult = try manager.refreshPressure(
-                probe: activeProbe,
-                options: policy.pressureOptions
-            )
+            activeController = try resolvePressureController()
+            if let ctrl = activeController {
+                pressureResult = try ctrl.refresh(manager: manager, probe: activeProbe)
+            } else {
+                pressureResult = try manager.refreshPressure(
+                    probe: activeProbe,
+                    options: policy.pressureOptions
+                )
+            }
         } else {
+            activeController = nil
             pressureResult = nil
         }
 
+        let effectiveTrimOnCritical =
+            activeController?.options.trimOnCritical ?? policy.pressureOptions.trimOnCritical
         let alreadyTrimmedByPressure =
             (pressureResult?.applied == true) &&
             (pressureResult?.pressure == .critical) &&
-            policy.pressureOptions.trimOnCritical
+            effectiveTrimOnCritical
 
         let idleEvicted: UInt64
         if shouldTrimConfig && !alreadyTrimmedByPressure {
@@ -195,6 +231,32 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
         } catch let error as AllocWardenError where error.status == .budgetExceeded {
             return false
         }
+    }
+
+    private func resolvePressureController() throws -> MemoryPressureController? {
+        if let external = externalPressureController {
+            return external
+        }
+        guard policy.pressureOptions.hysteresisBytes > 0 else {
+            return nil
+        }
+        stateLock.lock()
+        if let existing = ownedPressureController {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        let created = try AllocWarden.createPressureController(options: policy.pressureOptions)
+        stateLock.lock()
+        if let existing = ownedPressureController {
+            stateLock.unlock()
+            created.close()
+            return existing
+        }
+        ownedPressureController = created
+        stateLock.unlock()
+        return created
     }
 
     private func applyBackgroundBudgetIfConfigured(expectedEpoch: UInt64) throws -> Bool {

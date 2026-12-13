@@ -27,6 +27,15 @@ internal final class LockedCounter: @unchecked Sendable {
         return current
     }
 
+    @discardableResult
+    func decrement() -> Int {
+        lock.lock()
+        value -= 1
+        let current = value
+        lock.unlock()
+        return current
+    }
+
     var current: Int {
         lock.lock()
         let current = value
@@ -76,5 +85,23 @@ internal final class LockedBox<T>: @unchecked Sendable {
         let v = value
         lock.unlock()
         return v
+    }
+}
+
+internal final class LockedArray<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [T] = []
+
+    func append(_ value: T) {
+        lock.lock()
+        values.append(value)
+        lock.unlock()
+    }
+
+    var snapshot: [T] {
+        lock.lock()
+        let copy = values
+        lock.unlock()
+        return copy
     }
 }

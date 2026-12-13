@@ -353,4 +353,109 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         XCTAssertTrue(workCompleted.current)
         XCTAssertTrue(drainedAfterWork.current)
     }
+
+    func testTrimControllerStatefulPressureControllerPrecedenceAndLazyHysteresis() throws {
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+        let probe = try AllocWarden.createMemoryProbe()
+        defer { probe.close() }
+
+        // 1. Explicit MemoryPressureController handles both warning and background events.
+        let opts = try PressureOptions(
+            safetyReserveBytes: 1024 * 1024,
+            lowHeadroomBytes: 1024 * 1024,
+            maxSampleAgeMs: 5_000,
+            trimOnCritical: true,
+            hysteresisBytes: 512 * 1024
+        )
+        let externalCtrl = try AllocWarden.createPressureController(options: opts)
+        defer { externalCtrl.close() }
+
+        let trimCtrl = AppleMemoryTrimController(
+            manager: manager,
+            probe: probe,
+            policy: AppleMemoryPolicy(pressureOptions: opts),
+            pressureController: externalCtrl
+        )
+        let warnReport = try trimCtrl.onMemoryWarning()
+        let warnPressure = try XCTUnwrap(warnReport.pressureResult)
+        XCTAssertTrue(warnPressure.applied)
+        XCTAssertEqual(warnPressure.pressure, try externalCtrl.lastPressure())
+
+        let bgReport = try trimCtrl.onAppBackgrounded()
+        let bgPressure = try XCTUnwrap(bgReport.pressureResult)
+        XCTAssertTrue(bgPressure.applied)
+        XCTAssertEqual(bgPressure.pressure, try externalCtrl.lastPressure())
+
+        // 2. Precedence: external pressureController.options.trimOnCritical = false overrides
+        // policy.pressureOptions.trimOnCritical = true so trimIdle() still runs.
+        try manager.register(
+            id: "idle-res",
+            estimate: try MemoryEstimate(residentBytes: 1024 * 1024),
+            load: { "payload" },
+            destroy: { _ in }
+        )
+        try manager.withLease(id: "idle-res", as: String.self) { _ in }
+        XCTAssertEqual(try manager.state(id: "idle-res"), .ready)
+
+        let noTrimOpts = try PressureOptions(
+            safetyReserveBytes: UInt64.max,
+            lowHeadroomBytes: 0,
+            maxSampleAgeMs: 5_000,
+            trimOnCritical: false,
+            hysteresisBytes: 512 * 1024
+        )
+        let noTrimCtrl = try AllocWarden.createPressureController(options: noTrimOpts)
+        defer { noTrimCtrl.close() }
+
+        let precedenceCtrl = AppleMemoryTrimController(
+            manager: manager,
+            probe: probe,
+            policy: AppleMemoryPolicy(
+                trimIdleOnWarning: true,
+                pressureOptions: try PressureOptions(trimOnCritical: true)
+            ),
+            pressureController: noTrimCtrl
+        )
+        let critReport = try precedenceCtrl.onMemoryWarning()
+        let critPressure = try XCTUnwrap(critReport.pressureResult)
+        XCTAssertTrue(critPressure.applied)
+        XCTAssertEqual(critPressure.pressure, .critical)
+        XCTAssertEqual(critPressure.evictedCount, 0)
+        XCTAssertEqual(critReport.idleEvictedCount, 1)
+        XCTAssertEqual(try manager.state(id: "idle-res"), .unloaded)
+
+        // 3. 3-argument init with policy.pressureOptions.hysteresisBytes > 0 lazily creates and
+        // reuses an internal MemoryPressureController safely across concurrent calls.
+        let lazyHystPolicy = AppleMemoryPolicy(
+            trimIdleOnWarning: false,
+            trimIdleOnBackground: false,
+            pressureOptions: opts
+        )
+        let lazyCtrl = AppleMemoryTrimController(
+            manager: manager,
+            probe: probe,
+            policy: lazyHystPolicy
+        )
+        let errors = LockedArray<String>()
+        let group = DispatchGroup()
+        for _ in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                for _ in 0..<10 {
+                    do {
+                        let r = try lazyCtrl.onMemoryWarning()
+                        if r.pressureResult == nil {
+                            errors.append("Expected non-nil pressureResult")
+                        }
+                    } catch {
+                        errors.append("Unexpected lazy hysteresis error: \(error)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(errors.snapshot.isEmpty, "Lazy hysteresis errors: \(errors.snapshot)")
+    }
 }

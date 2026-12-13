@@ -605,6 +605,16 @@ public final class TaskScheduler: @unchecked Sendable {
         try checkStatus(status, operation: "requestStop")
     }
 
+    /// Returns lifetime scheduler counters and live queue gauges captured atomically.
+    public func stats() throws -> TaskSchedulerStats {
+        var rawStats = aw_scheduler_stats()
+        let status = try handle.use { schedulerPtr in
+            aw_scheduler_get_stats(schedulerPtr, &rawStats)
+        }
+        try checkStatus(status, operation: "schedulerStats")
+        return TaskSchedulerStats(cValue: rawStats)
+    }
+
     /// Stops the scheduler and joins all worker threads before returning.
     public func close() {
         handle.close()
