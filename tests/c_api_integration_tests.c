@@ -539,11 +539,15 @@ static void stats(void) {
 static void pressure_controller(void) {
     aw_memory_probe* p = NULL;
     aw_status status = aw_memory_probe_create(&p);
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(_WIN32)
+    CHECK(status == AW_OK && p);
+#else
     if (status == AW_UNSUPPORTED) {
         CHECK(!p);
         return;
     }
     CHECK(status == AW_OK && p);
+#endif
     fixture f = {0};
     aw_manager* m = make_manager(&f);
     aw_pressure_controller* ctrl = NULL;

@@ -361,6 +361,9 @@ public final class NativeBridgeSmokeTest {
                           controllerHandle[0], lastPressure),
                       "get refreshed last pressure");
         require(lastPressure[0] == pressure[0], "last pressure must reflect applied refresh");
+        require(NativeBridge.nativePressureControllerLastPressure(controllerHandle[0], new int[0])
+                        == AW_INVALID_ARGUMENT,
+                "undersized outPressure must be rejected");
         NativeBridge.nativeDestroyPressureController(controllerHandle[0]);
         NativeBridge.nativeDestroyPressureController(0L);
 
@@ -387,9 +390,6 @@ public final class NativeBridgeSmokeTest {
         require(NativeBridge.nativePressureControllerLastPressure(0L, lastPressure)
                         == AW_INVALID_ARGUMENT,
                 "null controller handle must be rejected in lastPressure");
-        require(NativeBridge.nativePressureControllerLastPressure(controllerHandle[0], new int[0])
-                        == AW_INVALID_ARGUMENT,
-                "undersized outPressure must be rejected");
         require(NativeBridge.nativePressureControllerRefresh(
                         0L, managerHandle[0], probeHandle[0], pressure)
                         == AW_INVALID_ARGUMENT,

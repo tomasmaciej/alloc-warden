@@ -33,11 +33,12 @@ struct MemoryPressureResult {
     std::size_t evicted = 0;
 };
 
-// Explicit polling, no background thread. Use one controller per manager (serialized polling
-// gives the most deterministic hysteresis transitions). Calls to refresh() and last_pressure()
-// on a live controller are thread-safe: hysteresis state is tied to the applied admission
-// revision so concurrent refreshes cannot roll back newer pressure transitions. Destruction
-// must not race with member calls.
+// Explicit polling, no background thread. Use one controller per manager and do not reuse a
+// controller (or its copy) with a different ResourceManager instance (hysteresis state is tied
+// to that manager's monotonic admission revision). Serialized polling gives the most
+// deterministic hysteresis transitions; calls to refresh() and last_pressure() on a live
+// controller are thread-safe so stale concurrent refreshes cannot roll back newer transitions.
+// Destruction must not race with member calls.
 // This is an advisory admission gate, not a physical memory cap or an OOM guarantee.
 class MemoryPressureController final {
    public:

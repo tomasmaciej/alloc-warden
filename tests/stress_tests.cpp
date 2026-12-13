@@ -828,7 +828,7 @@ void stress_hysteresis_and_stats_contention() {
     const auto ms = manager->stats();
     CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
     CHECK(ms.acquire_hits + ms.acquire_misses + ms.rejections_pressure + ms.rejections_budget +
-              ms.rejections_busy + ms.rejections_unknown + ms.loads_failed >
+              ms.rejections_busy + ms.rejections_unknown >
           0);
 
     (void)manager->trim_idle();

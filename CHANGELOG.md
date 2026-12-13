@@ -5,6 +5,44 @@ All notable changes to **AllocWarden** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+Feature release expanding platform coverage (Windows `MemoryProbe`, Linux `cgroup v2`), dynamic resource catalog management, pressure hysteresis, and lightweight runtime telemetry across C++20, C11 ABI v1, Android/Kotlin, and Apple/Swift — while preserving full **C ABI v1** binary compatibility (`AW_ABI_VERSION = 1`, `SOVERSION 1`).
+
+### Added
+
+- **Platform Memory Probes (`WindowsMemoryProbe` & Linux `cgroup v2`):**
+  - Implemented `WindowsMemoryProbe` backed by `K32GetProcessMemoryInfo` (`PSAPI_VERSION 2`, no extra `psapi.lib` dependency) and `GlobalMemoryStatusEx`, wired into `make_system_memory_probe()` and `aw_memory_probe_create()` on Windows.
+  - Added `ResidentMemorySource::WindowsProcessMemory` / `AW_RESIDENT_WINDOWS_PROCESS_MEMORY` (`4`).
+  - Added Linux `cgroup v2` hierarchy support to `LinuxMemoryProbe`: bounds `device.total` and `device.available` by effective `memory.max` / `memory.current` along the process hierarchy, excludes reclaimable `inactive_file` from `memory.stat` (with conservative fallback to `0`), fails closed when a finite limit has unreadable `memory.current`, rejects path traversal segments, and supports `cgroupns=host` fallback to `cgroup_root`.
+- **Dynamic Resource Catalog (`ResourceManager`):**
+  - Added `try_unregister()` / `unregister_resource()` removing unloaded resources via `std::map::extract()` and destroying captured factories outside the manager lock while advancing admission revision.
+  - Added bidirectional `try_set_memory_estimate()` / `set_memory_estimate()` allowing unloaded resources to raise or lower estimates with overflow checks and admission revision updates on actual changes.
+- **Memory Pressure Hysteresis & Lightweight Telemetry:**
+  - Added overflow-safe `hysteresis` option and `last_pressure()` to `MemoryPressureController`, preserving hysteresis memory across `Unknown` or superseded refreshes and tying state updates to monotonic admission revisions under a lightweight mutex for thread-safe concurrent `refresh()`.
+  - Added `ResourceManager::stats()` (`ResourceManagerStats`: 11 monotonic lifetime counters with `acquire_misses == loads_succeeded + loads_failed`).
+  - Added `TaskScheduler::stats()` (`TaskSchedulerStats`: 13 fields including `dispatched`, live `pending_current` / `running_current`, `pending_peak`, and saturated `total_queue_wait_ns` / `max_queue_wait_ns`) with strong exception safety on allocation failures.
+- **Additive C11 Shared ABI v1 (`40 aw_*` symbols, `SOVERSION 1`):**
+  - Exported 8 new additive functions: `aw_manager_unregister`, `aw_manager_set_estimate`, `aw_manager_get_stats`, `aw_scheduler_get_stats`, `aw_pressure_controller_create`, `aw_pressure_controller_destroy`, `aw_pressure_controller_last_pressure`, and `aw_pressure_controller_refresh`.
+  - Synchronized `alloc_warden_c.exports` (Mach-O) with ELF (`alloc_warden_c.version`) and Windows DLL exports (40 `aw_*` symbols total).
+- **Android / Kotlin Bindings (`bindings/android/`, `0.2.0`):**
+  - Added 8 new JNI native methods (41 exported JNI symbols total: `JNI_OnLoad`, `JNI_OnUnload`, and 39 `NativeBridge_*` entry points) and replaced vector storage in `JniManagerState` with an ID-keyed `std::unordered_map` so `unregister` releases JNI `GlobalRef`s outside the lock.
+  - Added Kotlin `MemoryPressureController : AutoCloseable`, `AllocWarden.createPressureController()`, `ResourceManager.unregister()`, `setEstimate()`, `stats()`, `TaskScheduler.stats()`, `ResourceManagerStats`, `TaskSchedulerStats`, `PressureOptions.hysteresisBytes`, and `ResidentMemorySource.WINDOWS_PROCESS_MEMORY`.
+  - Extended `AndroidMemoryTrimController` with an optional caller-owned `pressureController: MemoryPressureController?` parameter, fail-fast validation (`probe != null` when `pressureController != null`, and `hysteresisBytes == 0` when stateless), and `@JvmOverloads` constructors for Java interop.
+  - Added fail-fast validation in stateless `ResourceManager.refreshPressure()` when `options.hysteresisBytes > 0`.
+- **Apple / Swift Bindings (`Package.swift`, `bindings/swift/`):**
+  - Added `ALLOC_WARDEN_HAS_WINDOWS_MEMORY_PROBE` define for `.windows` in `Package.swift`.
+  - Added `MemoryPressureController`, `AllocWarden.createPressureController(options:)`, `ResourceManager.unregister(id:)`, `setEstimate(id:estimate:)`, `stats()`, `TaskScheduler.stats()`, `ResourceManagerStats`, `TaskSchedulerStats`, `PressureOptions.hysteresisBytes`, and `ResidentMemorySource.windowsProcessMemory`.
+  - Updated `ResourceManagerRetention` to key closures by raw UTF-8 bytes (`[UInt8]`) for exact byte parity with C++ `std::string` (avoiding NFC/NFD collisions) while releasing removed/rejected captures outside locks via `withExtendedLifetime`.
+  - Extended `AppleMemoryTrimController` with explicit `init(manager:probe:policy:pressureController:)`, lazy ARC-managed internal hysteresis for the 3-argument initializer, and `lastPressure()`.
+
+### Fixed
+
+- Re-lookup resource slots and cost estimates on each loop iteration in `ResourceManager::acquire()` after `evict_for()` unlocks, preventing stale-reference hazards under concurrent `unregister` or re-registration.
+- Updated JNI `decode_observation()` upper bound to accept `AW_RESIDENT_WINDOWS_PROCESS_MEMORY` during calibration.
+- Unified CMake `-fexperimental-library` detection for Clang/libc++ (`std::jthread` / `std::stop_token`), preserving existing `CMAKE_REQUIRED_FLAGS`, linking `Threads::Threads` in the probe, and propagating `target_link_options`.
+- Expanded unit, C11 ABI layout/integration, multithreaded JNI/Swift contention, and TSan/ASan/UBSan stress test suites.
+
 ## [0.1.0] - 2026-12-11
 
 Initial public release of AllocWarden, freezing **C ABI v1** (`AW_ABI_VERSION = 1`).

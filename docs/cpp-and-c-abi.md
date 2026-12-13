@@ -36,7 +36,7 @@ cmake --install build/shared --prefix /usr/local
 **CMake `find_package`:**
 
 ```cmake
-find_package(AllocWarden 0.1 CONFIG REQUIRED)
+find_package(AllocWarden 0.2 CONFIG REQUIRED)
 
 # Static C++20 runtime
 target_link_libraries(my_cpp_app PRIVATE AllocWarden::Runtime)
@@ -145,6 +145,14 @@ int main(void) {
     return 0;
 }
 ```
+
+---
+
+## Dynamic Catalog, Pressure Hysteresis & Telemetry (`v0.2.0`)
+
+* **Unregister & bidirectional estimates:** Call `manager->unregister_resource("llm-4b")` (`aw_manager_unregister`) once a resource is `Unloaded` to remove it and destroy captured factory state outside the manager lock. Use `manager->set_memory_estimate(id, estimate)` (`aw_manager_set_estimate`) to raise or lower an unloaded resource's estimate.
+* **Stateful hysteresis:** Create a long-lived `alloc_warden::MemoryPressureController` with `.hysteresis = 64ULL * 1024 * 1024` (or `aw_pressure_controller_create` in C11) and poll `refresh(*manager, probe)` / query `last_pressure()`.
+* **Telemetry:** Inspect `manager->stats()` (`aw_manager_get_stats`) for cache hits/misses, load outcomes, LRU/manual/trim evictions, and rejection counts, and `scheduler.stats()` (`aw_scheduler_get_stats`) for `submitted`, `dispatched`, terminal counts, live queue gauges, and queue wait latency (`total_queue_wait_ns / dispatched`).
 
 ---
 
