@@ -307,10 +307,12 @@ AW_API aw_status aw_manager_refresh_pressure(aw_manager* manager, const aw_memor
                                              const aw_pressure_options* options,
                                              aw_pressure_result* out_result);
 /* Stateful pressure controller supporting hysteresis across refreshes. NULL options
- * selects core defaults. Use one controller per manager; serialized polling provides
- * deterministic hysteresis transitions. Calls to refresh and last_pressure on a live
- * controller are thread-safe (stale concurrent refreshes cannot roll back newer hysteresis
- * state). Controller destruction must not race with refresh or last_pressure calls. */
+ * selects core defaults. Use one controller per manager and do not reuse a controller
+ * with a different manager instance (hysteresis state tracks that manager's monotonic
+ * admission revision). Serialized polling provides deterministic hysteresis transitions;
+ * calls to refresh and last_pressure on a live controller are thread-safe (stale
+ * concurrent refreshes cannot roll back newer hysteresis state). Controller destruction
+ * must not race with refresh or last_pressure calls. */
 typedef struct aw_pressure_controller aw_pressure_controller;
 typedef struct aw_pressure_controller_options {
     uint64_t safety_reserve;

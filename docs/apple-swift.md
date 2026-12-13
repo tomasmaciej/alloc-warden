@@ -9,11 +9,11 @@
 * **`AllocWarden`** — idiomatic, `Sendable`-safe Swift API with full parity to the Kotlin/Android layer.
 * **`CAllocWarden`** — low-level C11 ABI module (`src/module.modulemap` exposing `alloc_warden/alloc_warden.h`).
 
-**Supported platforms:** iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, visionOS 1+, and Linux (Swift 5.9+ / Swift 6).
+**Supported platforms:** iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, visionOS 1+, and Linux (Swift 5.9+ / Swift 6; `CAllocWarden` also defines `ALLOC_WARDEN_HAS_WINDOWS_MEMORY_PROBE` on Windows).
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tomasmaciej/alloc-warden.git", from: "0.1.0"),
+    .package(url: "https://github.com/tomasmaciej/alloc-warden.git", from: "0.2.0"),
 ],
 targets: [
     .target(
@@ -88,13 +88,25 @@ let generatedText = try outcome.get()
 import AllocWarden
 
 let probe = try AllocWarden.createMemoryProbe()
+defer { probe.close() }
+
+let pressureOptions = try PressureOptions(
+    safetyReserveBytes: 256 * 1024 * 1024,
+    lowHeadroomBytes: 128 * 1024 * 1024,
+    hysteresisBytes: 32 * 1024 * 1024
+)
+let pressureController = try AllocWarden.createPressureController(options: pressureOptions)
+defer { pressureController.close() }
+
 let controller = AppleMemoryTrimController(
     manager: manager,
     probe: probe,
     policy: AppleMemoryPolicy(
         trimIdleOnBackground: true,
-        backgroundBudgetBytes: 128 * 1024 * 1024
-    )
+        backgroundBudgetBytes: 128 * 1024 * 1024,
+        pressureOptions: pressureOptions
+    ),
+    pressureController: pressureController
 )
 let observer = AppleMemoryObserver(
     controller: controller,
@@ -102,10 +114,18 @@ let observer = AppleMemoryObserver(
     onError: { error in /* log error */ }
 )
 
-// On shutdown (before closing manager and probe):
+// Inspect runtime telemetry & last applied hysteresis state:
+let mgrStats = try manager.stats()
+let schedStats = try scheduler.stats()
+let currentPressure = try controller.lastPressure()
+
+// On shutdown (before closing pressureController, manager, and probe):
 observer.closeAndDrain()
 ```
 
+* You can also pass `policy.pressureOptions.hysteresisBytes > 0` to the 3-argument `AppleMemoryTrimController(manager:probe:policy:)` initializer; it lazily creates an internal `MemoryPressureController` released deterministically via ARC `deinit` and exposes `controller.lastPressure()`.
+* Stateless `manager.refreshPressure(probe:options:)` rejects `options.hysteresisBytes > 0` with `AllocWardenError.invalidArgument`.
+* Dynamic catalog updates are available via `try manager.unregister(id:)` (releasing captured Swift closures outside locks) and `try manager.setEstimate(id:estimate:)`.
 * On all Apple platforms, `AppleMemoryObserver` listens to `DispatchSource.makeMemoryPressureSource` for `.warning` and `.critical` events on an internal serial queue.
 * On UIKit platforms (`iOS`, `tvOS`, `visionOS`), it also observes `UIApplication.didEnterBackgroundNotification` and `UIApplication.willEnterForegroundNotification` (memory warnings are not double-subscribed).
 * On `macOS` and `watchOS`, forward background/foreground transitions manually via `observer.post(.background)` and `observer.postForeground()`.

@@ -4,8 +4,8 @@
 
 ## Modules
 
-* **Native JNI bridge (`bindings/android/CMakeLists.txt`):** compiles `liballoc_warden_android.so` with strict ELF symbol visibility (33 JNI symbols via `alloc_warden_android.version`), `-Wconversion -Wsign-conversion -Wshadow`, and `-Wl,-z,max-page-size=16384` for Android 15+ (API 35) 16 KB page-size alignment.
-* **Core Kotlin binding (`bindings/android/kotlin`, package `io.github.tomasmaciej.allocwarden`):** idiomatic wrappers over `NativeBridge`, lock-free atomic `NativeHandle`, coroutine-native `TaskScheduler`, `MemoryProbe`, `calibrateMemory`, and `AndroidMemoryTrimController`.
+* **Native JNI bridge (`bindings/android/CMakeLists.txt`):** compiles `liballoc_warden_android.so` with strict ELF symbol visibility (41 JNI symbols via `alloc_warden_android.version`: `JNI_OnLoad`, `JNI_OnUnload`, and 39 `NativeBridge_*` entry points), `-Wconversion -Wsign-conversion -Wshadow`, and `-Wl,-z,max-page-size=16384` for Android 15+ (API 35) 16 KB page-size alignment.
+* **Core Kotlin binding (`bindings/android/kotlin`, package `io.github.tomasmaciej.allocwarden`):** idiomatic wrappers over `NativeBridge`, lock-free atomic `NativeHandle`, dynamic `unregister()` / `setEstimate()`, `ResourceManager.stats()` / `TaskScheduler.stats()`, coroutine-native `TaskScheduler`, `MemoryProbe`, stateful `MemoryPressureController`, `calibrateMemory`, and `AndroidMemoryTrimController`.
 * **Android lifecycle adapter (`bindings/android/android-integration`):** `AllocWardenComponentCallbacks` implementing `ComponentCallbacks2` and offloading trim work off the Main Thread.
 
 ---
@@ -76,16 +76,25 @@ AllocWarden.createManager(budgetBytes = 512L * 1024 * 1024).use { manager ->
 
 ```kotlin
 import io.github.tomasmaciej.allocwarden.AllocWarden
+import io.github.tomasmaciej.allocwarden.PressureOptions
 import io.github.tomasmaciej.allocwarden.android.*
 
 val probe = AllocWarden.createMemoryProbe()
+val pressureOptions = PressureOptions(
+    safetyReserveBytes = 256L * 1024 * 1024,
+    lowHeadroomBytes = 128L * 1024 * 1024,
+    hysteresisBytes = 32L * 1024 * 1024,
+)
+val pressureController = AllocWarden.createPressureController(pressureOptions)
 val controller = AndroidMemoryTrimController(
     manager = manager,
     probe = probe,
     policy = TrimMemoryPolicy(
         trimOnUiHidden = true,
         backgroundBudgetBytes = 128L * 1024 * 1024,
+        pressureOptions = pressureOptions,
     ),
+    pressureController = pressureController,
 )
 val callbacks = AllocWardenComponentCallbacks(
     controller = controller,
@@ -95,9 +104,11 @@ val callbacks = AllocWardenComponentCallbacks(
 application.registerComponentCallbacks(callbacks)
 ```
 
-During teardown, unregister callbacks and call `callbacks.close(awaitTerminationMs = 5_000)` before closing `probe` and `manager`.
+* When passing a `MemoryPressureController` to `AndroidMemoryTrimController`, `probe` must be non-null, `pressureController.options` takes precedence over `policy.pressureOptions`, and the caller owns `pressureController.close()`.
+* Stateless `manager.refreshPressure(probe, options)` and `AndroidMemoryTrimController` (when `probe != null` and `pressureController == null`) fail fast with `IllegalArgumentException` if `hysteresisBytes > 0`.
+* During teardown, unregister callbacks and call `callbacks.close(awaitTerminationMs = 5_000)` before closing `pressureController`, `probe`, and `manager`.
 
-> **Android 14+ (API 34+) note:** Android 14 deprecated `TRIM_MEMORY_RUNNING_*`, `MODERATE`, `COMPLETE`, and `onLowMemory()`, delivering primarily `TRIM_MEMORY_UI_HIDDEN` and `TRIM_MEMORY_BACKGROUND`. For active foreground memory pressure protection on API 34+, schedule periodic `manager.refreshPressure(probe)` calls alongside `AllocWardenComponentCallbacks`.
+> **Android 14+ (API 34+) note:** Android 14 deprecated `TRIM_MEMORY_RUNNING_*`, `MODERATE`, `COMPLETE`, and `onLowMemory()`, delivering primarily `TRIM_MEMORY_UI_HIDDEN` and `TRIM_MEMORY_BACKGROUND`. For active foreground memory pressure protection on API 34+, schedule periodic `pressureController.refresh(manager, probe)` calls alongside `AllocWardenComponentCallbacks`.
 
 ---
 

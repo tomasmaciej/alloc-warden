@@ -640,7 +640,15 @@ class AllocWardenKotlinTest {
                                     }
                                 }
                                 2 -> {
-                                    runCatching { manager.unload(id) }
+                                    try {
+                                        manager.unload(id)
+                                    } catch (e: AllocWardenException) {
+                                        assertTrue(
+                                            e.status == AllocWardenStatus.BUSY ||
+                                                e.status == AllocWardenStatus.UNKNOWN_RESOURCE,
+                                            "Unexpected unload status: ${e.status}",
+                                        )
+                                    }
                                     val unregistered = try {
                                         manager.unregister(id)
                                         true
@@ -672,7 +680,15 @@ class AllocWardenKotlinTest {
                                     }
                                 }
                                 else -> {
-                                    runCatching { manager.unload(id) }
+                                    try {
+                                        manager.unload(id)
+                                    } catch (e: AllocWardenException) {
+                                        assertTrue(
+                                            e.status == AllocWardenStatus.BUSY ||
+                                                e.status == AllocWardenStatus.UNKNOWN_RESOURCE,
+                                            "Unexpected unload status: ${e.status}",
+                                        )
+                                    }
                                     try {
                                         manager.setEstimate(
                                             id,
@@ -703,7 +719,10 @@ class AllocWardenKotlinTest {
             }
 
             start.countDown()
-            workers.forEach { it.join(15_000) }
+            workers.forEach {
+                it.join(15_000)
+                assertFalse(it.isAlive, "Worker ${it.name} timed out")
+            }
             assertTrue(errors.isEmpty(), "Concurrent JNI errors: $errors")
             manager.trimIdle()
         }

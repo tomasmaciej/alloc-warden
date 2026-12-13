@@ -321,6 +321,8 @@ class AndroidMemoryTrimControllerTest {
                     )
                     val report = trimCtrl.onTrimMemory(TrimMemoryLevel.RUNNING_LOW.androidLevel)
                     val pr = assertNotNull(report.pressureResult)
+                    assertTrue(pr.applied)
+                    assertEquals(MemoryPressure.CRITICAL, pr.pressure)
                     assertEquals(0L, pr.evictedCount)
                     assertEquals(1L, report.idleEvictedCount)
                     assertEquals(ResourceState.UNLOADED, manager.state("idle-res"))
