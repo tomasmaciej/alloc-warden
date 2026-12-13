@@ -35,6 +35,61 @@ public final class MemoryProbe: @unchecked Sendable {
     }
 }
 
+/// Stateful memory pressure controller supporting hysteresis across `refresh(manager:probe:)`
+/// calls.
+///
+/// Use one controller instance per `ResourceManager` (do not reuse a controller across different
+/// manager instances). Calls to `refresh(manager:probe:)` and `lastPressure()` on a live
+/// controller are thread-safe. Calling `close()` is idempotent and waits for any in-flight
+/// operations to finish before releasing the native controller; deallocation also closes it
+/// deterministically.
+public final class MemoryPressureController: @unchecked Sendable {
+    private let handle: NativeHandle
+    public let options: PressureOptions
+
+    internal init(handle: NativeHandle, options: PressureOptions) {
+        self.handle = handle
+        self.options = options
+    }
+
+    public var isClosed: Bool {
+        handle.isClosed
+    }
+
+    /// Returns the last applied non-`.unknown` pressure level, or `.unknown` before the first
+    /// applied valid sample.
+    public func lastPressure() throws -> MemoryPressure {
+        var rawPressure: aw_memory_pressure = 0
+        let status = try handle.use { controllerPtr in
+            aw_pressure_controller_last_pressure(controllerPtr, &rawPressure)
+        }
+        try checkStatus(status, operation: "pressureControllerLastPressure")
+        return try MemoryPressure.fromNative(rawPressure)
+    }
+
+    /// Polls `probe`, classifies memory pressure with configured hysteresis, updates `manager`
+    /// admission headroom, and optionally trims idle resources on `.critical` pressure.
+    public func refresh(
+        manager: ResourceManager,
+        probe: MemoryProbe
+    ) throws -> PressureResult {
+        var rawResult = aw_pressure_result()
+        let status = try handle.use { controllerPtr in
+            try manager.withNativeHandle { managerPtr in
+                try probe.withNativeHandle { probePtr in
+                    aw_pressure_controller_refresh(controllerPtr, managerPtr, probePtr, &rawResult)
+                }
+            }
+        }
+        try checkStatus(status, operation: "pressureControllerRefresh")
+        return try PressureResult(cValue: rawResult)
+    }
+
+    public func close() {
+        handle.close()
+    }
+}
+
 /// Top-level factory and calibration namespace for AllocWarden.
 public enum AllocWarden {
     /// Compiled C ABI version (`AW_ABI_VERSION`).
@@ -75,6 +130,23 @@ public enum AllocWarden {
             aw_memory_probe_destroy(raw)
         }
         return MemoryProbe(handle: handle)
+    }
+
+    /// Creates a stateful `MemoryPressureController` supporting hysteresis across refreshes.
+    public static func createPressureController(
+        options: PressureOptions = .default
+    ) throws -> MemoryPressureController {
+        var cOptions = options.controllerCValue
+        var rawController: OpaquePointer?
+        let status = aw_pressure_controller_create(&cOptions, &rawController)
+        try checkStatus(status, operation: "createPressureController")
+        guard let ptr = rawController else {
+            throw AllocWardenError.status(.internalError, operation: "createPressureController")
+        }
+        let handle = NativeHandle(rawHandle: ptr, name: "MemoryPressureController") { raw in
+            aw_pressure_controller_destroy(raw)
+        }
+        return MemoryPressureController(handle: handle, options: options)
     }
 
     /// Derives observed and safety-padded `MemoryEstimate` values from sampled observations.

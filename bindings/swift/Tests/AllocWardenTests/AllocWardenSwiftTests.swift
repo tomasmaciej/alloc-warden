@@ -53,6 +53,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(MemoryDetail.detailed.rawValue, Int32(AW_MEMORY_DETAILED))
 
         // ResidentMemorySource
+        XCTAssertEqual(ResidentMemorySource.allCases.count, 5)
         XCTAssertEqual(ResidentMemorySource.unavailable.rawValue, Int32(AW_RESIDENT_UNAVAILABLE))
         XCTAssertEqual(
             ResidentMemorySource.processStatus.rawValue,
@@ -60,6 +61,10 @@ final class AllocWardenSwiftTests: XCTestCase {
         )
         XCTAssertEqual(ResidentMemorySource.smapsRollup.rawValue, Int32(AW_RESIDENT_SMAPS_ROLLUP))
         XCTAssertEqual(ResidentMemorySource.machTaskInfo.rawValue, Int32(AW_RESIDENT_MACH_TASK_INFO))
+        XCTAssertEqual(
+            ResidentMemorySource.windowsProcessMemory.rawValue,
+            Int32(AW_RESIDENT_WINDOWS_PROCESS_MEMORY)
+        )
 
         // MemoryPressure
         XCTAssertEqual(MemoryPressure.unknown.rawValue, Int32(AW_PRESSURE_UNKNOWN))
@@ -680,5 +685,456 @@ final class AllocWardenSwiftTests: XCTestCase {
         try m2.unload(id: "reentrant-destroy")
         XCTAssertTrue(m2.isClosed)
         XCTAssertEqual(destroyCount2.current, 1)
+    }
+
+    func testUnregisterSetEstimateAndManagerStatsEndToEnd() throws {
+        final class ReentrantCaptureGuard: @unchecked Sendable {
+            private let manager: ResourceManager
+            private let observedUnlocked: LockedFlag
+            private let deinitCounter: LockedCounter
+
+            init(
+                manager: ResourceManager,
+                observedUnlocked: LockedFlag,
+                deinitCounter: LockedCounter
+            ) {
+                self.manager = manager
+                self.observedUnlocked = observedUnlocked
+                self.deinitCounter = deinitCounter
+            }
+
+            deinit {
+                if let snap = try? manager.memory(), snap.budgetBytes == 4 * 1024 * 1024 {
+                    observedUnlocked.set(true)
+                }
+                deinitCounter.increment()
+            }
+        }
+
+        struct TestFailure: Error {}
+
+        let destroys = LockedCounter()
+        let captureDeinits = LockedCounter()
+        let observedUnlocked = LockedFlag()
+
+        let manager = try AllocWarden.createManager(
+            budgetBytes: 4 * 1024 * 1024,
+            policy: .leastRecentlyUsed
+        )
+        defer { manager.close() }
+
+        do {
+            let guardObj = ReentrantCaptureGuard(
+                manager: manager,
+                observedUnlocked: observedUnlocked,
+                deinitCounter: captureDeinits
+            )
+            try manager.register(
+                id: "model",
+                estimate: try MemoryEstimate(
+                    residentBytes: 2 * 1024 * 1024,
+                    workingExtraBytes: 512 * 1024
+                ),
+                load: {
+                    _ = guardObj
+                    return DummyModel("v1")
+                },
+                destroy: { _ in destroys.increment() }
+            )
+        }
+        try manager.register(
+            id: "other",
+            estimate: try MemoryEstimate(
+                residentBytes: 3 * 1024 * 1024,
+                workingExtraBytes: 512 * 1024
+            ),
+            load: { DummyModel("other") },
+            destroy: { _ in destroys.increment() }
+        )
+        try manager.register(
+            id: "huge",
+            estimate: try MemoryEstimate(residentBytes: 5 * 1024 * 1024),
+            load: { DummyModel("huge") },
+            destroy: { _ in }
+        )
+        try manager.register(
+            id: "bad",
+            estimate: try MemoryEstimate(residentBytes: 64 * 1024),
+            load: { () throws -> DummyModel in throw TestFailure() },
+            destroy: { _ in }
+        )
+
+        // setEstimate lowers and raises unloaded resources.
+        let lowered = try MemoryEstimate(
+            residentBytes: 1024 * 1024,
+            initializationExtraBytes: 128 * 1024,
+            workingExtraBytes: 64 * 1024
+        )
+        try manager.setEstimate(id: "model", estimate: lowered)
+        XCTAssertEqual(try manager.estimate(id: "model"), lowered)
+
+        // First acquire (cold load miss), busy checks while inUse, then warm hit.
+        try manager.withLease(id: "model", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "v1")
+            XCTAssertThrowsError(try manager.acquire(id: "model", as: DummyModel.self)) { err in
+                XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+            }
+            XCTAssertThrowsError(try manager.unregister(id: "model")) { err in
+                XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+            }
+            XCTAssertThrowsError(
+                try manager.setEstimate(
+                    id: "model",
+                    estimate: try MemoryEstimate(residentBytes: 512 * 1024)
+                )
+            ) { err in
+                XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+            }
+        }
+        try manager.withLease(id: "model", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "v1")
+        }
+
+        // Ready (idle) resource rejects unregister and setEstimate with .busy.
+        XCTAssertThrowsError(try manager.unregister(id: "model")) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+        }
+        XCTAssertThrowsError(
+            try manager.setEstimate(
+                id: "model",
+                estimate: try MemoryEstimate(residentBytes: 512 * 1024)
+            )
+        ) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+        }
+
+        // Trigger budgetExceeded, loadFailed, and unknownResource rejections.
+        XCTAssertThrowsError(try manager.acquire(id: "huge", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .budgetExceeded)
+        }
+        XCTAssertThrowsError(try manager.acquire(id: "bad", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .loadFailed)
+        }
+        XCTAssertThrowsError(try manager.acquire(id: "missing", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+
+        // Acquiring "other" (3.5 MiB) evicts idle "model" (1 MiB) via LRU.
+        try manager.withLease(id: "other", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "other")
+        }
+        XCTAssertEqual(destroys.current, 1)
+
+        // Manual unload of "other" + unregister of unloaded "model" releases captured closures
+        // outside manager locks.
+        try manager.unload(id: "other")
+        XCTAssertEqual(destroys.current, 2)
+
+        XCTAssertEqual(captureDeinits.current, 0)
+        try manager.unregister(id: "model")
+        XCTAssertEqual(captureDeinits.current, 1)
+        XCTAssertTrue(observedUnlocked.current)
+        XCTAssertThrowsError(try manager.state(id: "model")) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+
+        // Re-registering "model" works with new estimate & factory; trimIdle evicts it.
+        try manager.register(
+            id: "model",
+            estimate: try MemoryEstimate(residentBytes: 512 * 1024),
+            load: { DummyModel("v2") },
+            destroy: { _ in destroys.increment() }
+        )
+        try manager.withLease(id: "model", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "v2")
+        }
+        XCTAssertEqual(try manager.trimIdle(), 1)
+        XCTAssertEqual(destroys.current, 3)
+
+        // Trigger memoryPressure rejection.
+        let adm = try manager.admission()
+        _ = try manager.updateAdmission(expectedRevision: adm.revision, headroomBytes: 0)
+        XCTAssertThrowsError(try manager.acquire(id: "model", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .memoryPressure)
+        }
+
+        // Verify all 11 ResourceManagerStats counters.
+        let stats = try manager.stats()
+        XCTAssertEqual(stats.acquireHits, 1)
+        XCTAssertEqual(stats.loadsSucceeded, 3)
+        XCTAssertEqual(stats.loadsFailed, 1)
+        XCTAssertEqual(stats.acquireMisses, stats.loadsSucceeded + stats.loadsFailed)
+        XCTAssertEqual(stats.evictionsLRU, 1)
+        XCTAssertEqual(stats.evictionsManual, 1)
+        XCTAssertEqual(stats.evictionsTrim, 1)
+        XCTAssertEqual(stats.rejectionsBusy, 1)
+        XCTAssertEqual(stats.rejectionsBudget, 1)
+        XCTAssertEqual(stats.rejectionsPressure, 1)
+        XCTAssertEqual(stats.rejectionsUnknown, 1)
+
+        // Validation errors for unregister and setEstimate.
+        XCTAssertThrowsError(try manager.unregister(id: "")) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try manager.unregister(id: "bad\0id")) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try manager.unregister(id: "missing")) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+        XCTAssertThrowsError(
+            try manager.setEstimate(id: "", estimate: try MemoryEstimate(residentBytes: 64))
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try manager.setEstimate(id: "bad\0id", estimate: try MemoryEstimate(residentBytes: 64))
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try manager.setEstimate(id: "missing", estimate: try MemoryEstimate(residentBytes: 64))
+        ) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+
+        // Calibration with ResidentMemorySource.windowsProcessMemory.
+        func winRss(_ ts: Int64, _ rss: UInt64) -> MemoryObservation {
+            MemoryObservation(
+                sampledAtNs: ts,
+                residentBytes: rss,
+                residentSource: .windowsProcessMemory,
+                detail: .basic
+            )
+        }
+        let cal = try AllocWarden.calibrateMemory(
+            run: CalibrationRun(
+                baseline: winRss(10, 100),
+                loading: [winRss(20, 250)],
+                resident: winRss(30, 200),
+                working: [winRss(40, 230)]
+            ),
+            options: CalibrationOptions(metric: .rss, safetyMarginPercent: 0)
+        )
+        XCTAssertEqual(cal.error, .ok)
+        XCTAssertEqual(
+            cal.recommended,
+            try MemoryEstimate(residentBytes: 100, initializationExtraBytes: 50, workingExtraBytes: 30)
+        )
+    }
+
+    func testMemoryPressureControllerLifecycleAndStatelessHysteresisGuard() throws {
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+        let probe = try AllocWarden.createMemoryProbe()
+        defer { probe.close() }
+
+        // Stateless manager.refreshPressure must reject hysteresisBytes > 0.
+        let hystOpts = try PressureOptions(
+            safetyReserveBytes: 1024 * 1024,
+            lowHeadroomBytes: 1024 * 1024,
+            maxSampleAgeMs: 5_000,
+            trimOnCritical: false,
+            hysteresisBytes: 512 * 1024
+        )
+        XCTAssertThrowsError(try manager.refreshPressure(probe: probe, options: hystOpts)) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+
+        // Stateful controller tracks lastPressure and closes idempotently.
+        let controller = try AllocWarden.createPressureController(options: hystOpts)
+        XCTAssertFalse(controller.isClosed)
+        XCTAssertEqual(controller.options, hystOpts)
+        XCTAssertEqual(try controller.lastPressure(), .unknown)
+
+        let res = try controller.refresh(manager: manager, probe: probe)
+        XCTAssertTrue(res.applied)
+        XCTAssertEqual(try controller.lastPressure(), res.pressure)
+
+        controller.close()
+        controller.close()
+        XCTAssertTrue(controller.isClosed)
+        XCTAssertThrowsError(try controller.lastPressure()) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try controller.refresh(manager: manager, probe: probe)) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+
+        // Closed manager or closed probe passed to live controller throws .handleClosed.
+        let liveCtrl = try AllocWarden.createPressureController()
+        defer { liveCtrl.close() }
+
+        let closedManager = try AllocWarden.createManager(budgetBytes: 8 * 1024 * 1024)
+        closedManager.close()
+        XCTAssertThrowsError(try liveCtrl.refresh(manager: closedManager, probe: probe)) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+
+        let closedProbe = try AllocWarden.createMemoryProbe()
+        closedProbe.close()
+        XCTAssertThrowsError(try liveCtrl.refresh(manager: manager, probe: closedProbe)) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+    }
+
+    func testConcurrentRegisterUnregisterAcquireAndSetEstimate() throws {
+        let resourceCount = 6
+        let workerCount = 6
+        let iterations = 80
+        let liveCount = LockedCounter()
+        let errors = LockedArray<String>()
+
+        let manager = try AllocWarden.createManager(
+            budgetBytes: 256 * 1024,
+            policy: .leastRecentlyUsed
+        )
+        defer { manager.close() }
+
+        for i in 0..<resourceCount {
+            let id = "res-\(i)"
+            try manager.register(
+                id: id,
+                estimate: try MemoryEstimate(residentBytes: 32 * 1024, workingExtraBytes: 8 * 1024),
+                load: {
+                    liveCount.increment()
+                    return DummyModel(id)
+                },
+                destroy: { _ in liveCount.decrement() }
+            )
+        }
+
+        let startGate = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        for worker in 0..<workerCount {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                _ = startGate.wait(timeout: .now() + 5)
+                for iter in 0..<iterations {
+                    let id = "res-\((worker + iter) % resourceCount)"
+                    switch iter % 4 {
+                    case 0, 1:
+                        do {
+                            try manager.withLease(id: id, as: DummyModel.self) { model in
+                                if model.name != id {
+                                    errors.append("Expected \(id), got \(model.name)")
+                                }
+                            }
+                        } catch let err as AllocWardenError
+                            where err.status == .busy || err.status == .budgetExceeded
+                                || err.status == .unknownResource
+                        {
+                            break
+                        } catch {
+                            errors.append("Unexpected withLease error: \(error)")
+                        }
+                    case 2:
+                        do {
+                            try manager.unload(id: id)
+                        } catch let err as AllocWardenError
+                            where err.status == .busy || err.status == .unknownResource
+                        {
+                            break
+                        } catch {
+                            errors.append("Unexpected unload error: \(error)")
+                        }
+                        var unregistered = false
+                        do {
+                            try manager.unregister(id: id)
+                            unregistered = true
+                        } catch let err as AllocWardenError
+                            where err.status == .busy || err.status == .unknownResource
+                        {
+                            unregistered = false
+                        } catch {
+                            errors.append("Unexpected unregister error: \(error)")
+                        }
+                        if unregistered {
+                            do {
+                                let est = try MemoryEstimate(
+                                    residentBytes: 24 * 1024,
+                                    workingExtraBytes: 8 * 1024
+                                )
+                                try manager.register(
+                                    id: id,
+                                    estimate: est,
+                                    load: {
+                                        liveCount.increment()
+                                        return DummyModel(id)
+                                    },
+                                    destroy: { _ in liveCount.decrement() }
+                                )
+                            } catch let err as AllocWardenError
+                                where err.status == .alreadyRegistered
+                            {
+                                break
+                            } catch {
+                                errors.append("Unexpected re-register error: \(error)")
+                            }
+                        }
+                    default:
+                        do {
+                            try manager.unload(id: id)
+                        } catch let err as AllocWardenError
+                            where err.status == .busy || err.status == .unknownResource
+                        {
+                            break
+                        } catch {
+                            errors.append("Unexpected unload error: \(error)")
+                        }
+                        do {
+                            let newRes = UInt64(16 + (iter % 3) * 8) * 1024
+                            let est = try MemoryEstimate(
+                                residentBytes: newRes,
+                                workingExtraBytes: 8 * 1024
+                            )
+                            try manager.setEstimate(id: id, estimate: est)
+                        } catch let err as AllocWardenError
+                            where err.status == .busy || err.status == .unknownResource
+                        {
+                            break
+                        } catch {
+                            errors.append("Unexpected setEstimate error: \(error)")
+                        }
+                        do {
+                            let s = try manager.stats()
+                            if s.acquireMisses != s.loadsSucceeded + s.loadsFailed {
+                                errors.append("Stats invariant violated: \(s)")
+                            }
+                        } catch {
+                            errors.append("Unexpected stats error: \(error)")
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..<workerCount {
+            startGate.signal()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success, "Concurrent workers timed out")
+        XCTAssertTrue(errors.snapshot.isEmpty, "Concurrent errors: \(errors.snapshot)")
+
+        _ = try manager.trimIdle()
+        XCTAssertEqual(liveCount.current, 0)
     }
 }

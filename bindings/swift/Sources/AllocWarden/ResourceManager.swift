@@ -84,18 +84,14 @@ private func cResourceDestroy(
 
 internal final class ResourceManagerRetention: @unchecked Sendable {
     private let lock = NSLock()
-    private var boxes: [ObjectIdentifier: AnyResourceLifecycleBox] = [:]
+    private var boxes: [String: AnyResourceLifecycleBox] = [:]
 
-    func insert(_ box: AnyResourceLifecycleBox) {
+    func withLock<R>(
+        _ body: (inout [String: AnyResourceLifecycleBox]) throws -> R
+    ) rethrows -> R {
         lock.lock()
-        boxes[ObjectIdentifier(box)] = box
-        lock.unlock()
-    }
-
-    func remove(_ box: AnyResourceLifecycleBox) {
-        lock.lock()
-        boxes.removeValue(forKey: ObjectIdentifier(box))
-        lock.unlock()
+        defer { lock.unlock() }
+        return try body(&boxes)
     }
 }
 
@@ -156,6 +152,10 @@ public final class ResourceLease<T: Sendable>: @unchecked Sendable {
         }
     }
 
+    internal func withNativeHandle<R>(_ body: (OpaquePointer) throws -> R) throws -> R {
+        try handle.use(body)
+    }
+
     public func close() {
         handle.close()
     }
@@ -202,8 +202,8 @@ public final class ResourceManager: @unchecked Sendable {
 
     /// Registers a resource specification and lifecycle callbacks under a unique identifier.
     ///
-    /// Registered specifications stay associated with the manager for its lifetime; avoid
-    /// capturing short-lived UI objects strongly inside `load` or `destroy`.
+    /// Registered specifications stay associated with the manager until removed with
+    /// `unregister(id:)` or until the manager is destroyed.
     public func register<T: Sendable>(
         id: String,
         estimate: MemoryEstimate,
@@ -212,12 +212,15 @@ public final class ResourceManager: @unchecked Sendable {
     ) throws {
         try validateResourceID(id)
         let box: AnyResourceLifecycleBox = TypedResourceLifecycleBox(load: load, destroy: destroy)
-        retention.insert(box)
         let rawContext = Unmanaged.passUnretained(box).toOpaque()
 
-        do {
-            let status: aw_status = try handle.use { managerPtr in
-                id.withCString { cId in
+        let status: aw_status = try handle.use { managerPtr in
+            retention.withLock { boxes in
+                if boxes[id] != nil {
+                    return Int32(AW_ALREADY_REGISTERED)
+                }
+                boxes[id] = box
+                let regStatus = id.withCString { cId in
                     var spec = aw_resource_spec()
                     spec.id = cId
                     spec.memory = estimate.cValue
@@ -226,12 +229,38 @@ public final class ResourceManager: @unchecked Sendable {
                     spec.context = rawContext
                     return aw_manager_register(managerPtr, &spec)
                 }
+                if regStatus != Int32(AW_OK) {
+                    _ = boxes.removeValue(forKey: id)
+                }
+                return regStatus
             }
-            try checkStatus(status, operation: "register('\(id)')")
-        } catch {
-            retention.remove(box)
-            throw error
         }
+        // Keep `box` alive until after retention.lock and handle.use exit so any captured Swift
+        // objects are released outside locks on registration failure.
+        withExtendedLifetime(box) {}
+        try checkStatus(status, operation: "register('\(id)')")
+    }
+
+    /// Removes an unloaded resource from the catalog and releases its retained lifecycle closures.
+    ///
+    /// Fails with `.unknownResource` if `id` is not registered, or `.busy` if the resource is
+    /// currently loaded (`ready`/`inUse`) or transitioning (`loading`/`unloading`).
+    public func unregister(id: String) throws {
+        try validateResourceID(id)
+        let (status, removedBox): (aw_status, AnyResourceLifecycleBox?) =
+            try handle.use { managerPtr in
+                retention.withLock { boxes in
+                    let unregStatus = id.withCString { cId in
+                        aw_manager_unregister(managerPtr, cId)
+                    }
+                    let removed =
+                        unregStatus == Int32(AW_OK) ? boxes.removeValue(forKey: id) : nil
+                    return (unregStatus, removed)
+                }
+            }
+        // Release removed lifecycle closures outside both retention.lock and handle.use.
+        withExtendedLifetime(removedBox) {}
+        try checkStatus(status, operation: "unregister('\(id)')")
     }
 
     /// Acquires an exclusive `ResourceLease`, loading the resource on demand if needed.
@@ -332,6 +361,30 @@ public final class ResourceManager: @unchecked Sendable {
         try checkStatus(status, operation: "raiseEstimate('\(id)')")
     }
 
+    /// Replaces the memory estimate (may raise or lower) for an unloaded resource.
+    ///
+    /// Fails with `.unknownResource` if `id` is not registered, `.busy` if the resource is
+    /// loaded or transitioning, or `.estimateRejected` on overflow.
+    public func setEstimate(id: String, estimate: MemoryEstimate) throws {
+        try validateResourceID(id)
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_set_estimate(managerPtr, cId, estimate.cValue)
+            }
+        }
+        try checkStatus(status, operation: "setEstimate('\(id)')")
+    }
+
+    /// Returns lifetime resource manager counters captured consistently under the manager lock.
+    public func stats() throws -> ResourceManagerStats {
+        var rawStats = aw_manager_stats()
+        let status = try handle.use { managerPtr in
+            aw_manager_get_stats(managerPtr, &rawStats)
+        }
+        try checkStatus(status, operation: "stats")
+        return ResourceManagerStats(cValue: rawStats)
+    }
+
     /// Returns the current logical memory budget, reserved, and available byte counts.
     public func memory() throws -> MemorySnapshot {
         var rawSnapshot = aw_memory_snapshot()
@@ -392,10 +445,18 @@ public final class ResourceManager: @unchecked Sendable {
 
     /// Polls `probe` and updates admission headroom (and optionally trims idle resources on
     /// `.critical` pressure).
+    ///
+    /// For non-zero hysteresis (`options.hysteresisBytes > 0`), use a stateful
+    /// `MemoryPressureController` created via `AllocWarden.createPressureController(options:)`.
     public func refreshPressure(
         probe: MemoryProbe,
         options: PressureOptions = .default
     ) throws -> PressureResult {
+        guard options.hysteresisBytes == 0 else {
+            throw AllocWardenError.invalidArgument(
+                "Use AllocWarden.createPressureController(options:) when hysteresisBytes > 0"
+            )
+        }
         var cOptions = options.cValue
         var rawResult = aw_pressure_result()
         let status = try handle.use { managerPtr in

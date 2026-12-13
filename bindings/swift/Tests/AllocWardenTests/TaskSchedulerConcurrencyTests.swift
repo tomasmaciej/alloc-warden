@@ -507,4 +507,139 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         scheduler.close()
         XCTAssertEqual(destroys.current, 1)
     }
+
+    func testSchedulerStatsTracksDispatchedOutcomesAndQueueWait() async throws {
+        struct BoomError: Error {}
+
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+        try manager.register(
+            id: "llm",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { FakeEngine("stats") },
+            destroy: { _ in }
+        )
+
+        let scheduler = try manager.createScheduler(
+            options: try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 2)
+        )
+        defer { scheduler.close() }
+
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        defer { releaseBlocker.signal() }
+
+        let blocker = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { engine, _ in
+            blockerStarted.signal()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+            return engine.label
+        }
+        defer { blocker.close() }
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+
+        // Fill pending queue (2) and trigger queueFull (3rd pending).
+        let queuedCancel = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self,
+            priority: .low
+        ) { engine, _ in engine.label }
+        defer { queuedCancel.close() }
+
+        let queuedRun = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self,
+            priority: .high
+        ) { engine, _ in engine.label }
+        defer { queuedRun.close() }
+
+        let overflow = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self
+        ) { engine, _ in engine.label }
+        defer { overflow.close() }
+        if case .queueFull = await overflow.value() {} else {
+            XCTFail("Expected .queueFull")
+        }
+
+        // Cancel one pending task and let queuedRun accumulate measurable queue wait time.
+        XCTAssertTrue(try queuedCancel.cancel())
+        if case .cancelled = await queuedCancel.value() {} else {
+            XCTFail("Expected .cancelled for queued task")
+        }
+        try await Task.sleep(nanoseconds: 5_000_000)
+
+        releaseBlocker.signal()
+        if case .completed = await blocker.value() {} else {
+            XCTFail("Expected .completed for blocker")
+        }
+        if case .completed = await queuedRun.value() {} else {
+            XCTFail("Expected .completed for queuedRun")
+        }
+
+        // ResourceUnavailable and Failed outcomes.
+        let missing = try await scheduler.execute(
+            resourceID: "missing",
+            as: FakeEngine.self
+        ) { engine, _ in engine.label }
+        if case .resourceUnavailable = missing {} else {
+            XCTFail("Expected .resourceUnavailable")
+        }
+
+        let failed: TaskOutcome<String> = try await scheduler.execute(
+            resourceID: "llm",
+            as: FakeEngine.self
+        ) { _, _ in throw BoomError() }
+        if case .failed = failed {} else {
+            XCTFail("Expected .failed")
+        }
+
+        // Running task cancelled via requestStop(), followed by Stopped rejection.
+        let runningStarted = DispatchSemaphore(value: 0)
+        let runningStop = DispatchSemaphore(value: 0)
+        defer { runningStop.signal() }
+        let running = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { engine, stop in
+            let reg = try stop.registerCallback { runningStop.signal() }
+            defer { reg.close() }
+            runningStarted.signal()
+            _ = runningStop.wait(timeout: .now() + 5)
+            return engine.label
+        }
+        defer { running.close() }
+        XCTAssertEqual(runningStarted.wait(timeout: .now() + 5), .success)
+
+        try scheduler.requestStop()
+        if case .cancelled = await running.value() {} else {
+            XCTFail("Expected .cancelled for running task on requestStop")
+        }
+
+        let stopped = try await scheduler.execute(
+            resourceID: "llm",
+            as: FakeEngine.self
+        ) { engine, _ in engine.label }
+        if case .stopped = stopped {} else {
+            XCTFail("Expected .stopped after requestStop")
+        }
+
+        let stats = try scheduler.stats()
+        XCTAssertEqual(stats.submitted, 8)
+        XCTAssertEqual(stats.dispatched, 5)
+        XCTAssertEqual(stats.completed, 2)
+        XCTAssertEqual(stats.cancelled, 2)
+        XCTAssertEqual(stats.resourceUnavailable, 1)
+        XCTAssertEqual(stats.failed, 1)
+        XCTAssertEqual(stats.queueFull, 1)
+        XCTAssertEqual(stats.stopped, 1)
+        XCTAssertEqual(stats.pendingCurrent, 0)
+        XCTAssertEqual(stats.runningCurrent, 0)
+        XCTAssertEqual(stats.pendingPeak, 2)
+        XCTAssertGreaterThan(stats.maxQueueWaitNs, 0)
+        XCTAssertGreaterThanOrEqual(stats.totalQueueWaitNs, stats.maxQueueWaitNs)
+
+        scheduler.close()
+        XCTAssertThrowsError(try scheduler.stats()) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed after scheduler.close(), got \(err)")
+            }
+        }
+    }
 }

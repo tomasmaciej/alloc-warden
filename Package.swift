@@ -42,6 +42,11 @@ let package = Package(
                     to: "1",
                     .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .visionOS])
                 ),
+                .define(
+                    "ALLOC_WARDEN_HAS_WINDOWS_MEMORY_PROBE",
+                    to: "1",
+                    .when(platforms: [.windows])
+                ),
             ],
             linkerSettings: [
                 .linkedLibrary("pthread", .when(platforms: [.linux])),
