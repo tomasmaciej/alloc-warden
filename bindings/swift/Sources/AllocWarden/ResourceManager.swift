@@ -84,10 +84,12 @@ private func cResourceDestroy(
 
 internal final class ResourceManagerRetention: @unchecked Sendable {
     private let lock = NSLock()
-    private var boxes: [String: AnyResourceLifecycleBox] = [:]
+    // Key by raw UTF-8 bytes so Swift matches C++ std::string byte-for-byte without
+    // Unicode NFC/NFD canonical equivalence collapsing distinct C++ IDs.
+    private var boxes: [[UInt8]: AnyResourceLifecycleBox] = [:]
 
     func withLock<R>(
-        _ body: (inout [String: AnyResourceLifecycleBox]) throws -> R
+        _ body: (inout [[UInt8]: AnyResourceLifecycleBox]) throws -> R
     ) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
@@ -152,10 +154,6 @@ public final class ResourceLease<T: Sendable>: @unchecked Sendable {
         }
     }
 
-    internal func withNativeHandle<R>(_ body: (OpaquePointer) throws -> R) throws -> R {
-        try handle.use(body)
-    }
-
     public func close() {
         handle.close()
     }
@@ -211,15 +209,16 @@ public final class ResourceManager: @unchecked Sendable {
         destroy: @escaping @Sendable (T) -> Void = { _ in }
     ) throws {
         try validateResourceID(id)
+        let key = Array(id.utf8)
         let box: AnyResourceLifecycleBox = TypedResourceLifecycleBox(load: load, destroy: destroy)
         let rawContext = Unmanaged.passUnretained(box).toOpaque()
 
         let status: aw_status = try handle.use { managerPtr in
             retention.withLock { boxes in
-                if boxes[id] != nil {
+                if boxes[key] != nil {
                     return Int32(AW_ALREADY_REGISTERED)
                 }
-                boxes[id] = box
+                boxes[key] = box
                 let regStatus = id.withCString { cId in
                     var spec = aw_resource_spec()
                     spec.id = cId
@@ -230,7 +229,7 @@ public final class ResourceManager: @unchecked Sendable {
                     return aw_manager_register(managerPtr, &spec)
                 }
                 if regStatus != Int32(AW_OK) {
-                    _ = boxes.removeValue(forKey: id)
+                    _ = boxes.removeValue(forKey: key)
                 }
                 return regStatus
             }
@@ -247,6 +246,7 @@ public final class ResourceManager: @unchecked Sendable {
     /// currently loaded (`ready`/`inUse`) or transitioning (`loading`/`unloading`).
     public func unregister(id: String) throws {
         try validateResourceID(id)
+        let key = Array(id.utf8)
         let (status, removedBox): (aw_status, AnyResourceLifecycleBox?) =
             try handle.use { managerPtr in
                 retention.withLock { boxes in
@@ -254,7 +254,7 @@ public final class ResourceManager: @unchecked Sendable {
                         aw_manager_unregister(managerPtr, cId)
                     }
                     let removed =
-                        unregStatus == Int32(AW_OK) ? boxes.removeValue(forKey: id) : nil
+                        unregStatus == Int32(AW_OK) ? boxes.removeValue(forKey: key) : nil
                     return (unregStatus, removed)
                 }
             }
@@ -486,6 +486,10 @@ public final class ResourceManager: @unchecked Sendable {
             withExtendedLifetime(sharedRetention) {}
         }
         return TaskScheduler(handle: schedulerHandle, retention: sharedRetention)
+    }
+
+    internal func withNativeHandle<R>(_ body: (OpaquePointer) throws -> R) throws -> R {
+        try handle.use(body)
     }
 
     public func close() {

@@ -773,6 +773,18 @@ final class AllocWardenSwiftTests: XCTestCase {
         try manager.setEstimate(id: "model", estimate: lowered)
         XCTAssertEqual(try manager.estimate(id: "model"), lowered)
 
+        let raised = try MemoryEstimate(
+            residentBytes: 1536 * 1024,
+            initializationExtraBytes: 256 * 1024,
+            workingExtraBytes: 128 * 1024
+        )
+        try manager.setEstimate(id: "model", estimate: raised)
+        XCTAssertEqual(try manager.estimate(id: "model"), raised)
+
+        // Restore lowered estimate so subsequent LRU eviction math (1 MiB + 3.5 MiB > 4 MiB) holds.
+        try manager.setEstimate(id: "model", estimate: lowered)
+        XCTAssertEqual(try manager.estimate(id: "model"), lowered)
+
         // First acquire (cold load miss), busy checks while inUse, then warm hit.
         try manager.withLease(id: "model", as: DummyModel.self) { model in
             XCTAssertEqual(model.name, "v1")
@@ -929,6 +941,76 @@ final class AllocWardenSwiftTests: XCTestCase {
             cal.recommended,
             try MemoryEstimate(residentBytes: 100, initializationExtraBytes: 50, workingExtraBytes: 30)
         )
+
+        // Failed register (.alreadyRegistered) also releases captured closures outside locks.
+        let failCaptureDeinits = LockedCounter()
+        let failObservedUnlocked = LockedFlag()
+        do {
+            let dupGuard = ReentrantCaptureGuard(
+                manager: manager,
+                observedUnlocked: failObservedUnlocked,
+                deinitCounter: failCaptureDeinits
+            )
+            XCTAssertThrowsError(
+                try manager.register(
+                    id: "model",
+                    estimate: try MemoryEstimate(residentBytes: 64 * 1024),
+                    load: {
+                        _ = dupGuard
+                        return DummyModel("dup")
+                    },
+                    destroy: { _ in }
+                )
+            ) { err in
+                XCTAssertEqual((err as? AllocWardenError)?.status, .alreadyRegistered)
+            }
+        }
+        XCTAssertEqual(failCaptureDeinits.current, 1)
+        XCTAssertTrue(failObservedUnlocked.current)
+
+        // Unicode NFC vs NFD IDs have distinct UTF-8 bytes and must stay distinct in retention.
+        let nfcID = "caf\u{00E9}"
+        let nfdID = "cafe\u{0301}"
+        XCTAssertEqual(nfcID, nfdID)
+        XCTAssertNotEqual(Array(nfcID.utf8), Array(nfdID.utf8))
+        try manager.register(
+            id: nfcID,
+            estimate: try MemoryEstimate(residentBytes: 64),
+            load: { DummyModel("nfc") },
+            destroy: { _ in }
+        )
+        try manager.register(
+            id: nfdID,
+            estimate: try MemoryEstimate(residentBytes: 64),
+            load: { DummyModel("nfd") },
+            destroy: { _ in }
+        )
+        try manager.unregister(id: nfcID)
+        XCTAssertThrowsError(try manager.state(id: nfcID)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+        XCTAssertEqual(try manager.state(id: nfdID), .unloaded)
+        try manager.unregister(id: nfdID)
+
+        // Closed manager rejects unregister, setEstimate, and stats with .handleClosed.
+        manager.close()
+        XCTAssertThrowsError(try manager.unregister(id: "model")) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try manager.setEstimate(id: "model", estimate: try MemoryEstimate(residentBytes: 64))
+        ) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try manager.stats()) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
     }
 
     func testMemoryPressureControllerLifecycleAndStatelessHysteresisGuard() throws {
@@ -936,6 +1018,15 @@ final class AllocWardenSwiftTests: XCTestCase {
         defer { manager.close() }
         let probe = try AllocWarden.createMemoryProbe()
         defer { probe.close() }
+
+        // PressureOptions validation rejects maxSampleAgeMs == 0 even when hysteresisBytes > 0.
+        XCTAssertThrowsError(
+            try PressureOptions(maxSampleAgeMs: 0, hysteresisBytes: 1024)
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
 
         // Stateless manager.refreshPressure must reject hysteresisBytes > 0.
         let hystOpts = try PressureOptions(

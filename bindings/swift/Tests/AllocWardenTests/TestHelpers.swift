@@ -88,7 +88,7 @@ internal final class LockedBox<T>: @unchecked Sendable {
     }
 }
 
-internal final class LockedArray<T>: @unchecked Sendable {
+internal final class LockedArray<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [T] = []
 
@@ -103,5 +103,40 @@ internal final class LockedArray<T>: @unchecked Sendable {
         let copy = values
         lock.unlock()
         return copy
+    }
+}
+
+internal final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signaled: Bool = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        lock.lock()
+        if signaled {
+            lock.unlock()
+            return
+        }
+        signaled = true
+        let toResume = waiters
+        waiters.removeAll()
+        lock.unlock()
+
+        for continuation in toResume {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if signaled {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
     }
 }

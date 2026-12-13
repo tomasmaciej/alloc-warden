@@ -525,7 +525,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         )
         defer { scheduler.close() }
 
-        let blockerStarted = DispatchSemaphore(value: 0)
+        let blockerStarted = AsyncSignal()
         let releaseBlocker = DispatchSemaphore(value: 0)
         defer { releaseBlocker.signal() }
 
@@ -535,7 +535,7 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             return engine.label
         }
         defer { blocker.close() }
-        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+        await blockerStarted.wait()
 
         // Fill pending queue (2) and trigger queueFull (3rd pending).
         let queuedCancel = try scheduler.submit(
@@ -593,8 +593,8 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             XCTFail("Expected .failed")
         }
 
-        // Running task cancelled via requestStop(), followed by Stopped rejection.
-        let runningStarted = DispatchSemaphore(value: 0)
+        // Running task + queued pending task cancelled via requestStop(), followed by Stopped.
+        let runningStarted = AsyncSignal()
         let runningStop = DispatchSemaphore(value: 0)
         defer { runningStop.signal() }
         let running = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { engine, stop in
@@ -605,11 +605,20 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             return engine.label
         }
         defer { running.close() }
-        XCTAssertEqual(runningStarted.wait(timeout: .now() + 5), .success)
+        await runningStarted.wait()
+
+        let drainedPending = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self
+        ) { engine, _ in engine.label }
+        defer { drainedPending.close() }
 
         try scheduler.requestStop()
         if case .cancelled = await running.value() {} else {
             XCTFail("Expected .cancelled for running task on requestStop")
+        }
+        if case .cancelled = await drainedPending.value() {} else {
+            XCTFail("Expected .cancelled for pending task drained by requestStop")
         }
 
         let stopped = try await scheduler.execute(
@@ -621,10 +630,10 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         }
 
         let stats = try scheduler.stats()
-        XCTAssertEqual(stats.submitted, 8)
+        XCTAssertEqual(stats.submitted, 9)
         XCTAssertEqual(stats.dispatched, 5)
         XCTAssertEqual(stats.completed, 2)
-        XCTAssertEqual(stats.cancelled, 2)
+        XCTAssertEqual(stats.cancelled, 3)
         XCTAssertEqual(stats.resourceUnavailable, 1)
         XCTAssertEqual(stats.failed, 1)
         XCTAssertEqual(stats.queueFull, 1)
