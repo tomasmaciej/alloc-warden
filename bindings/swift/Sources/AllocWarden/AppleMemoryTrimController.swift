@@ -200,6 +200,22 @@ public final class AppleMemoryTrimController: @unchecked Sendable {
         try onMemoryEvent(.background)
     }
 
+    /// Returns the last applied non-`.unknown` pressure level from the active stateful
+    /// `MemoryPressureController` (explicit or lazily created), or `.unknown` if stateless
+    /// or not yet refreshed.
+    public func lastPressure() throws -> MemoryPressure {
+        if let external = externalPressureController {
+            return try external.lastPressure()
+        }
+        stateLock.lock()
+        let owned = ownedPressureController
+        stateLock.unlock()
+        guard let owned else {
+            return .unknown
+        }
+        return try owned.lastPressure()
+    }
+
     /// Restores the saved foreground budget if the app previously lowered it on backgrounding.
     ///
     /// Invalidates any in-flight background transition so a stale background trim cannot

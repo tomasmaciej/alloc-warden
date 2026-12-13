@@ -371,21 +371,27 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         let externalCtrl = try AllocWarden.createPressureController(options: opts)
         defer { externalCtrl.close() }
 
-        let trimCtrl = AppleMemoryTrimController(
-            manager: manager,
-            probe: probe,
-            policy: AppleMemoryPolicy(pressureOptions: opts),
-            pressureController: externalCtrl
-        )
-        let warnReport = try trimCtrl.onMemoryWarning()
-        let warnPressure = try XCTUnwrap(warnReport.pressureResult)
-        XCTAssertTrue(warnPressure.applied)
-        XCTAssertEqual(warnPressure.pressure, try externalCtrl.lastPressure())
+        do {
+            let trimCtrl = AppleMemoryTrimController(
+                manager: manager,
+                probe: probe,
+                policy: AppleMemoryPolicy(pressureOptions: opts),
+                pressureController: externalCtrl
+            )
+            let warnReport = try trimCtrl.onMemoryWarning()
+            let warnPressure = try XCTUnwrap(warnReport.pressureResult)
+            XCTAssertTrue(warnPressure.applied)
+            XCTAssertEqual(warnPressure.pressure, try externalCtrl.lastPressure())
+            XCTAssertEqual(try trimCtrl.lastPressure(), warnPressure.pressure)
 
-        let bgReport = try trimCtrl.onAppBackgrounded()
-        let bgPressure = try XCTUnwrap(bgReport.pressureResult)
-        XCTAssertTrue(bgPressure.applied)
-        XCTAssertEqual(bgPressure.pressure, try externalCtrl.lastPressure())
+            let bgReport = try trimCtrl.onAppBackgrounded()
+            let bgPressure = try XCTUnwrap(bgReport.pressureResult)
+            XCTAssertTrue(bgPressure.applied)
+            XCTAssertEqual(bgPressure.pressure, try externalCtrl.lastPressure())
+        }
+        // Deallocating AppleMemoryTrimController must NOT close caller-owned externalCtrl.
+        XCTAssertFalse(externalCtrl.isClosed)
+        XCTAssertNotEqual(try externalCtrl.lastPressure(), .unknown)
 
         // 2. Precedence: external pressureController.options.trimOnCritical = false overrides
         // policy.pressureOptions.trimOnCritical = true so trimIdle() still runs.
@@ -457,5 +463,19 @@ final class AppleMemoryTrimControllerTests: XCTestCase {
         }
         XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
         XCTAssertTrue(errors.snapshot.isEmpty, "Lazy hysteresis errors: \(errors.snapshot)")
+
+        // Verify onAppBackgrounded() also works on the lazy hysteresis path and exposes lastPressure().
+        let lazyBgReport = try lazyCtrl.onAppBackgrounded()
+        let lazyBgPressure = try XCTUnwrap(lazyBgReport.pressureResult)
+        XCTAssertTrue(lazyBgPressure.applied)
+        XCTAssertEqual(try lazyCtrl.lastPressure(), lazyBgPressure.pressure)
+
+        // Unrefreshed / stateless AppleMemoryTrimController reports .unknown.
+        let freshCtrl = AppleMemoryTrimController(
+            manager: manager,
+            probe: probe,
+            policy: lazyHystPolicy
+        )
+        XCTAssertEqual(try freshCtrl.lastPressure(), .unknown)
     }
 }
