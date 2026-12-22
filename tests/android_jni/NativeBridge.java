@@ -98,6 +98,10 @@ public final class NativeBridge {
                                                     int maxPendingTasks,
                                                     long[] outSchedulerHandle);
 
+    public static native int nativeCreateSchedulerEx(long managerHandle, int maxConcurrentTasks,
+                                                      int maxPendingTasks, long agingIntervalMs,
+                                                      long[] outSchedulerHandle);
+
     public static native void nativeDestroyScheduler(long schedulerHandle);
 
     public static native int nativeSchedulerRequestStop(long schedulerHandle);

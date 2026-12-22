@@ -586,6 +586,37 @@ aw_status aw_scheduler_create(aw_manager* manager, const aw_scheduler_options* o
     });
 }
 
+aw_status aw_scheduler_create_ex(aw_manager* manager, const aw_scheduler_options_ex* options,
+                                 aw_scheduler** out_scheduler) {
+    if (!out_scheduler)
+        return AW_INVALID_ARGUMENT;
+    *out_scheduler = nullptr;
+    if (!manager) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (options) {
+        constexpr auto kMaxAgingMs =
+            static_cast<uint64_t>(std::chrono::milliseconds::max().count());
+        if (!options->max_concurrent_tasks || !options->max_pending_tasks ||
+            options->aging_interval_ms > kMaxAgingMs) {
+            return AW_INVALID_ARGUMENT;
+        }
+    }
+    return boundary([&]() -> aw_status {
+        aw::SchedulerOptions config;
+        if (options) {
+            config = aw::SchedulerOptions{
+                .max_concurrent_tasks = options->max_concurrent_tasks,
+                .max_pending_tasks = options->max_pending_tasks,
+                .aging_interval = std::chrono::milliseconds(
+                    static_cast<std::chrono::milliseconds::rep>(options->aging_interval_ms)),
+            };
+        }
+        *out_scheduler = new aw_scheduler(manager->impl, config);
+        return AW_OK;
+    });
+}
+
 void aw_scheduler_destroy(aw_scheduler* scheduler) {
     delete scheduler;
 }

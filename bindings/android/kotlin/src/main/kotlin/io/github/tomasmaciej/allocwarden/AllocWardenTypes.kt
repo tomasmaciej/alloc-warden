@@ -211,13 +211,15 @@ data class PressureResult(
     val observation: MemoryObservation,
 )
 
-data class SchedulerOptions(
+data class SchedulerOptions @JvmOverloads constructor(
     val maxConcurrentTasks: Int = 1,
     val maxPendingTasks: Int = 64,
+    val agingIntervalMs: Long = 0L,
 ) {
     init {
         require(maxConcurrentTasks > 0) { "maxConcurrentTasks must be positive" }
         require(maxPendingTasks > 0) { "maxPendingTasks must be positive" }
+        require(agingIntervalMs >= 0L) { "agingIntervalMs must be non-negative" }
     }
 }
 

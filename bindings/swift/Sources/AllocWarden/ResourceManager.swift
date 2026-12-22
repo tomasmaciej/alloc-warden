@@ -572,10 +572,18 @@ public final class ResourceManager: @unchecked Sendable {
     /// Creates a `TaskScheduler` backed by this manager. The scheduler may safely outlive
     /// `ResourceManager.close()`.
     public func createScheduler(options: SchedulerOptions = .default) throws -> TaskScheduler {
-        var cOptions = options.cValue
         var rawScheduler: OpaquePointer?
-        let status = try handle.use { managerPtr in
-            aw_scheduler_create(managerPtr, &cOptions, &rawScheduler)
+        let status: aw_status
+        if options.agingIntervalMs > 0 {
+            var cOptionsEx = options.cExValue
+            status = try handle.use { managerPtr in
+                aw_scheduler_create_ex(managerPtr, &cOptionsEx, &rawScheduler)
+            }
+        } else {
+            var cOptions = options.cValue
+            status = try handle.use { managerPtr in
+                aw_scheduler_create(managerPtr, &cOptions, &rawScheduler)
+            }
         }
         try checkStatus(status, operation: "createScheduler")
         guard let schedulerPtr = rawScheduler else {

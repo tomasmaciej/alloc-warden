@@ -329,6 +329,7 @@ void scheduler_invalid() {
     rejects([&] { TaskScheduler invalid(nullptr); });
     rejects([&] { TaskScheduler invalid(manager, {0, 1}); });
     rejects([&] { TaskScheduler invalid(manager, {1, 0}); });
+    rejects([&] { TaskScheduler invalid(manager, {1, 1, -1ms}); });
     TaskScheduler scheduler(manager);
     rejects([&] { (void)scheduler.submit("", noop); });
     rejects([&] { (void)scheduler.submit("a", {}); });
@@ -780,6 +781,118 @@ void scheduler_cancellable_factory() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void scheduler_priority_aging() {
+    auto manager = manager_with_resources();
+
+    // 1. Low task aged >= 2 * aging_interval preempts fresh High task on the same resource.
+    {
+        Gate gate;
+        std::latch entered(1);
+        std::vector<int> order;
+        TaskScheduler scheduler(
+            manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 16, .aging_interval = 15ms});
+        auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+            entered.count_down();
+            gate.wait(token);
+        });
+        entered.wait();
+
+        auto aged_low = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(1); }, TaskPriority::Low);
+        std::this_thread::sleep_for(45ms);
+        auto fresh_high = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(2); }, TaskPriority::High);
+
+        gate.release();
+        completed(blocker);
+        completed(aged_low);
+        completed(fresh_high);
+        CHECK((order == std::vector<int>{1, 2}));
+    }
+
+    // 2. Low task aged by 1 interval reaches Normal: beats fresh Normal, still yields to High.
+    {
+        Gate gate;
+        std::latch entered(1);
+        std::vector<int> order;
+        TaskScheduler scheduler(
+            manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 16, .aging_interval = 60ms});
+        auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+            entered.count_down();
+            gate.wait(token);
+        });
+        entered.wait();
+
+        auto aged_low = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(1); }, TaskPriority::Low);
+        // Wait > 1x interval (60ms) but < 2x interval (120ms): Low promotes to Normal only.
+        std::this_thread::sleep_for(75ms);
+        auto fresh_normal = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(2); }, TaskPriority::Normal);
+        auto fresh_high = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(3); }, TaskPriority::High);
+
+        gate.release();
+        completed(blocker);
+        completed(aged_low);
+        completed(fresh_normal);
+        completed(fresh_high);
+        CHECK((order == std::vector<int>{3, 1, 2}));
+    }
+
+    // 3. Zero aging_interval (default) keeps strict High > Normal > Low even after waiting.
+    {
+        Gate gate;
+        std::latch entered(1);
+        std::vector<int> order;
+        TaskScheduler scheduler(
+            manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 16, .aging_interval = 0ms});
+        auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+            entered.count_down();
+            gate.wait(token);
+        });
+        entered.wait();
+
+        auto old_low = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(1); }, TaskPriority::Low);
+        std::this_thread::sleep_for(25ms);
+        auto fresh_high = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(2); }, TaskPriority::High);
+
+        gate.release();
+        completed(blocker);
+        completed(old_low);
+        completed(fresh_high);
+        CHECK((order == std::vector<int>{2, 1}));
+    }
+
+    // 4. Extreme aging_interval (milliseconds::max()) must not overflow and keeps strict order.
+    {
+        Gate gate;
+        std::latch entered(1);
+        std::vector<int> order;
+        TaskScheduler scheduler(manager, {.max_concurrent_tasks = 1,
+                                          .max_pending_tasks = 16,
+                                          .aging_interval = std::chrono::milliseconds::max()});
+        auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+            entered.count_down();
+            gate.wait(token);
+        });
+        entered.wait();
+
+        auto low = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(1); }, TaskPriority::Low);
+        auto high = scheduler.submit(
+            "a", [&](Resource&, std::stop_token) { order.push_back(2); }, TaskPriority::High);
+
+        gate.release();
+        completed(blocker);
+        completed(low);
+        completed(high);
+        CHECK((order == std::vector<int>{2, 1}));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -806,6 +919,7 @@ int main(int argc, char** argv) {
         {"scheduler_large_queue_priority", scheduler_large_queue_priority},
         {"scheduler_stats", scheduler_stats},
         {"scheduler_cancellable_factory", scheduler_cancellable_factory},
+        {"scheduler_priority_aging", scheduler_priority_aging},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

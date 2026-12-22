@@ -305,12 +305,22 @@ class ResourceManager internal constructor(
     fun createScheduler(options: SchedulerOptions = SchedulerOptions()): TaskScheduler {
         val out = LongArray(1)
         val status = handle.use { managerHandle ->
-            NativeBridge.nativeCreateScheduler(
-                managerHandle = managerHandle,
-                maxConcurrentTasks = options.maxConcurrentTasks,
-                maxPendingTasks = options.maxPendingTasks,
-                outSchedulerHandle = out,
-            )
+            if (options.agingIntervalMs > 0L) {
+                NativeBridge.nativeCreateSchedulerEx(
+                    managerHandle = managerHandle,
+                    maxConcurrentTasks = options.maxConcurrentTasks,
+                    maxPendingTasks = options.maxPendingTasks,
+                    agingIntervalMs = options.agingIntervalMs,
+                    outSchedulerHandle = out,
+                )
+            } else {
+                NativeBridge.nativeCreateScheduler(
+                    managerHandle = managerHandle,
+                    maxConcurrentTasks = options.maxConcurrentTasks,
+                    maxPendingTasks = options.maxPendingTasks,
+                    outSchedulerHandle = out,
+                )
+            }
         }
         checkStatus(status, "createScheduler")
         val schedulerHandle = NativeHandle(out[0], "TaskScheduler") { raw ->

@@ -31,6 +31,28 @@ constexpr std::size_t priority_index(TaskPriority priority) noexcept {
     return 1;
 }
 
+std::size_t effective_priority(std::size_t base_priority,
+                               std::chrono::steady_clock::time_point enqueued_at,
+                               std::chrono::steady_clock::time_point now,
+                               std::chrono::milliseconds aging_interval) noexcept {
+    if (aging_interval <= std::chrono::milliseconds::zero() ||
+        base_priority >= kPriorityCount - 1 || now <= enqueued_at) {
+        return base_priority;
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - enqueued_at);
+    if (elapsed_ms < aging_interval) {
+        return base_priority;
+    }
+    const auto steps = elapsed_ms / aging_interval;
+    const auto needed =
+        static_cast<std::chrono::milliseconds::rep>(kPriorityCount - 1 - base_priority);
+    if (steps >= needed) {
+        return kPriorityCount - 1;
+    }
+    return base_priority + static_cast<std::size_t>(steps);
+}
+
 std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point start,
                          std::chrono::steady_clock::time_point end) noexcept {
     if (end <= start) {
@@ -77,6 +99,7 @@ struct TaskScheduler::Job {
     std::stop_source stop;
     Queue::iterator queue_pos{};
     std::chrono::steady_clock::time_point enqueued_at{};
+    std::uint64_t enqueue_seq = 0;
     Phase phase = Phase::Pending;
     bool in_queue = false;
     bool cancellation_requested = false;
@@ -127,6 +150,7 @@ struct TaskScheduler::State {
     // Views into Job::resource_id strings owned by running jobs (erased before removing from
     // running).
     std::unordered_set<std::string_view> busy_resources;
+    std::uint64_t next_enqueue_seq = 0;
     TaskSchedulerStats stats{};
     bool closing = false;
     bool stop_completed = false;
@@ -137,17 +161,46 @@ struct TaskScheduler::State {
         busy_resources.reserve(config.max_concurrent_tasks);
     }
 
-    // Requires mutex. Checks High -> Normal -> Low in FIFO order, skipping busy resources in O(1).
+    // Requires mutex. Without aging, checks High -> Normal -> Low in FIFO order, skipping busy
+    // resources in O(1). With aging enabled, inspects the earliest non-busy head of each priority
+    // queue and picks the highest effective priority, breaking ties by oldest enqueue_seq.
     NextJob next() {
+        if (options.aging_interval <= std::chrono::milliseconds::zero()) {
+            for (std::size_t p = kPriorityCount; p-- > 0;) {
+                auto& queue = pending[p];
+                for (auto it = queue.begin(); it != queue.end(); ++it) {
+                    if (!busy_resources.contains((*it)->resource_id)) {
+                        return {p, it};
+                    }
+                }
+            }
+            return {};
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        NextJob best{};
+        std::size_t best_effective = 0;
+        std::uint64_t best_seq = 0;
         for (std::size_t p = kPriorityCount; p-- > 0;) {
             auto& queue = pending[p];
             for (auto it = queue.begin(); it != queue.end(); ++it) {
                 if (!busy_resources.contains((*it)->resource_id)) {
-                    return {p, it};
+                    const auto eff =
+                        effective_priority(p, (*it)->enqueued_at, now, options.aging_interval);
+                    const auto seq = (*it)->enqueue_seq;
+                    if (!best.found() || eff > best_effective ||
+                        (eff == best_effective && seq < best_seq)) {
+                        best = {p, it};
+                        best_effective = eff;
+                        best_seq = seq;
+                    }
+                    // Queue p is ordered by ascending enqueued_at / enqueue_seq, so later
+                    // entries in the same queue cannot beat this candidate.
+                    break;
                 }
             }
         }
-        return {};
+        return best;
     }
 };
 
@@ -195,8 +248,10 @@ bool TaskScheduler::TaskHandle::cancel() const {
 }
 
 TaskScheduler::TaskScheduler(std::shared_ptr<ResourceManager> manager, SchedulerOptions options) {
-    if (!manager || options.max_concurrent_tasks == 0 || options.max_pending_tasks == 0) {
-        throw std::invalid_argument("TaskScheduler requires a manager and positive limits");
+    if (!manager || options.max_concurrent_tasks == 0 || options.max_pending_tasks == 0 ||
+        options.aging_interval < std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument(
+            "TaskScheduler requires a manager, positive limits, and non-negative aging_interval");
     }
     state_ = std::make_shared<State>(std::move(manager), options);
     workers_.reserve(options.max_concurrent_tasks);
@@ -249,6 +304,7 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
             // Allocate the list node before mutating counters so bad_alloc preserves invariants.
             queue.push_back(job);
             job->enqueued_at = enqueued_at;
+            job->enqueue_seq = ++state_->next_enqueue_seq;
             job->queue_pos = std::prev(queue.end());
             job->in_queue = true;
             ++state_->pending_count;

@@ -1944,6 +1944,52 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
     return AW_OK;
 }
 
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeCreateSchedulerEx(
+    JNIEnv* env, jclass, jlong manager_handle, jint max_concurrent_tasks, jint max_pending_tasks,
+    jlong aging_interval_ms, jlongArray out_scheduler_handle) {
+    capture_jvm(env);
+    if (!has_capacity(env, out_scheduler_handle, kHandleArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kHandleArraySize>(env, out_scheduler_handle)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr ||
+        max_concurrent_tasks <= 0 || max_pending_tasks <= 0 || aging_interval_ms < 0) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    const aw_scheduler_options_ex options{
+        static_cast<std::uint32_t>(max_concurrent_tasks),
+        static_cast<std::uint32_t>(max_pending_tasks),
+        static_cast<std::uint64_t>(aging_interval_ms),
+    };
+    aw_scheduler* scheduler = nullptr;
+    const auto status = aw_scheduler_create_ex(manager_wrapper->manager, &options, &scheduler);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    JniSchedulerHandle* wrapper = nullptr;
+    try {
+        wrapper = new JniSchedulerHandle{scheduler, manager_wrapper->state};
+    } catch (const std::bad_alloc&) {
+        aw_scheduler_destroy(scheduler);
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        aw_scheduler_destroy(scheduler);
+        return AW_INTERNAL_ERROR;
+    }
+
+    const jlong handle = to_handle(wrapper);
+    if (!write_values(env, out_scheduler_handle, std::array<jlong, 1>{handle})) {
+        delete wrapper;
+        return AW_INTERNAL_ERROR;
+    }
+    return AW_OK;
+}
+
 JNIEXPORT void JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeDestroyScheduler(
     JNIEnv*, jclass, jlong scheduler_handle) {
     delete from_handle<JniSchedulerHandle>(scheduler_handle);

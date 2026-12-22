@@ -553,4 +553,59 @@ class TaskSchedulerCoroutineTest {
                 }
         }
     }
+
+    @Test
+    fun priorityAgingPreventsLowPriorityStarvationUnderHighSubmissions() = runBlocking {
+        assertFailsWith<IllegalArgumentException> {
+            SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 8, agingIntervalMs = -1L)
+        }
+
+        val blockerStarted = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val executionOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("aging") },
+                destroy = {},
+            )
+
+            manager.createScheduler(
+                SchedulerOptions(
+                    maxConcurrentTasks = 1,
+                    maxPendingTasks = 16,
+                    agingIntervalMs = 15L,
+                ),
+            ).use { scheduler ->
+                val blocker = scheduler.submit<FakeEngine, Unit>("llm") { _, _ ->
+                    blockerStarted.countDown()
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+
+                val agedLow = scheduler.submit<FakeEngine, Unit>("llm", TaskPriority.LOW) { _, _ ->
+                    executionOrder.add("low")
+                }
+
+                // Wait > 2 * agingIntervalMs so LOW ages to effective HIGH with older enqueue_seq.
+                delay(45L)
+
+                val freshHigh = scheduler.submit<FakeEngine, Unit>("llm", TaskPriority.HIGH) { _, _ ->
+                    executionOrder.add("high")
+                }
+
+                releaseBlocker.countDown()
+                assertIs<TaskOutcome.Completed<Unit>>(blocker.await())
+                assertIs<TaskOutcome.Completed<Unit>>(agedLow.await())
+                assertIs<TaskOutcome.Completed<Unit>>(freshHigh.await())
+                blocker.close()
+                agedLow.close()
+                freshHigh.close()
+
+                assertEquals(listOf("low", "high"), executionOrder)
+            }
+        }
+    }
 }

@@ -183,6 +183,12 @@ typedef struct aw_scheduler_options {
     uint32_t max_concurrent_tasks;
     uint32_t max_pending_tasks;
 } aw_scheduler_options;
+typedef struct aw_scheduler_options_ex {
+    uint32_t max_concurrent_tasks;
+    uint32_t max_pending_tasks;
+    /* Priority aging interval in milliseconds (0 disables aging). */
+    uint64_t aging_interval_ms;
+} aw_scheduler_options_ex;
 typedef struct aw_task_result {
     aw_task_status status;
     aw_status acquire_status;
@@ -201,6 +207,10 @@ typedef void (*aw_stop_callback_fn)(void* context);
 
 AW_API aw_status aw_scheduler_create(aw_manager* manager, const aw_scheduler_options* options,
                                      aw_scheduler** out_scheduler);
+/* Creates a scheduler with extended options (including anti-starvation priority aging).
+ * NULL options selects core defaults. */
+AW_API aw_status aw_scheduler_create_ex(aw_manager* manager, const aw_scheduler_options_ex* options,
+                                        aw_scheduler** out_scheduler);
 AW_API void aw_scheduler_destroy(aw_scheduler* scheduler);
 AW_API aw_status aw_scheduler_request_stop(aw_scheduler* scheduler);
 /* Lifetime scheduler counters and live queue gauges captured atomically. */
