@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -795,6 +796,159 @@ void manager_stats() {
     CHECK(live == 0);
 }
 
+void cancellable_factory_lifecycle() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+
+    // Reject specs with neither factory nor cancellable_factory, or with both set.
+    CHECK(!manager.register_resource({"none", {10, 0, 0}, {}, {}}));
+    CHECK(
+        !manager.register_resource({"both",
+                                    {10, 0, 0},
+                                    [] { return std::make_unique<Resource>(); },
+                                    [](std::stop_token) { return std::make_unique<Resource>(); }}));
+
+    // Normal acquire with empty stop_token calls cancellable_factory with stop_requested == false.
+    bool saw_stop = true;
+    CHECK(manager.register_resource(
+        {.id = "basic", .memory = {40, 10, 5}, .cancellable_factory = [&](std::stop_token stop) {
+             saw_stop = stop.stop_requested();
+             ++loads;
+             return std::make_unique<FakeResource>(live);
+         }}));
+    {
+        auto res = manager.acquire("basic");
+        CHECK(res && !saw_stop && loads == 1 && live == 1);
+    }
+    CHECK(manager.state("basic") == ResourceState::Ready);
+
+    // Pre-cancelled token returns Cancelled without invoking factory, evicting, or using credit.
+    CHECK(manager.register_resource(
+        {.id = "other",
+         .memory = {70, 0, 0},
+         .cancellable_factory = [&](std::stop_token) -> std::unique_ptr<Resource> {
+             ++loads;
+             return std::make_unique<FakeResource>(live);
+         }}));
+    CHECK(manager.update_admission_limit(manager.admission().revision, 100));
+    std::stop_source pre_stopped;
+    pre_stopped.request_stop();
+    const auto stats_before = manager.stats();
+    auto pre_res = manager.acquire("other", pre_stopped.get_token());
+    CHECK(!pre_res && pre_res.error == AcquireError::Cancelled);
+    CHECK(loads == 1 && manager.state("basic") == ResourceState::Ready);
+    CHECK(manager.admission().remaining == 100);
+    const auto stats_after = manager.stats();
+    CHECK(stats_after.acquire_misses == stats_before.acquire_misses &&
+          stats_after.loads_failed == stats_before.loads_failed &&
+          stats_after.evictions_lru == stats_before.evictions_lru);
+    CHECK(manager.update_admission_limit(manager.admission().revision, std::nullopt));
+    CHECK(manager.unload("basic") && live == 0);
+
+    // Mid-load cancellation via std::stop_callback wakes factory and aborts cleanly to Unloaded.
+    std::latch entered(1);
+    std::latch stop_fired(1);
+    std::atomic<int> abort_loads{0};
+    CHECK(manager.register_resource(
+        {.id = "abortable",
+         .memory = {40, 20, 10},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             abort_loads.fetch_add(1, std::memory_order_relaxed);
+             std::stop_callback cb(stop, [&] { stop_fired.count_down(); });
+             entered.count_down();
+             stop_fired.wait();
+             if (stop.stop_requested()) {
+                 return nullptr;
+             }
+             return std::make_unique<FakeResource>(live);
+         }}));
+    std::stop_source mid_stop;
+    ResourceManager::AcquireResult mid_res{AcquireError::None, {}};
+    std::jthread loader([&] { mid_res = manager.acquire("abortable", mid_stop.get_token()); });
+    entered.wait();
+    CHECK(manager.state("abortable") == ResourceState::Loading);
+    CHECK(manager.memory().reserved == 60);
+    mid_stop.request_stop();
+    loader.join();
+    CHECK(!mid_res && mid_res.error == AcquireError::Cancelled);
+    CHECK(abort_loads.load() == 1 && live == 0 && manager.memory().reserved == 0);
+    CHECK(manager.state("abortable") == ResourceState::Unloaded);
+
+    // Throwing after stop_requested() also reports Cancelled (not LoadFailed).
+    std::latch throw_entered(1), throw_stop(1);
+    CHECK(manager.register_resource(
+        {.id = "throwing",
+         .memory = {30, 10, 5},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             std::stop_callback cb(stop, [&] { throw_stop.count_down(); });
+             throw_entered.count_down();
+             throw_stop.wait();
+             throw std::runtime_error("aborted");
+         }}));
+    std::stop_source throw_src;
+    ResourceManager::AcquireResult throw_res{AcquireError::None, {}};
+    std::jthread throw_loader(
+        [&] { throw_res = manager.acquire("throwing", throw_src.get_token()); });
+    throw_entered.wait();
+    throw_src.request_stop();
+    throw_loader.join();
+    CHECK(!throw_res && throw_res.error == AcquireError::Cancelled);
+    CHECK(manager.state("throwing") == ResourceState::Unloaded && manager.memory().reserved == 0);
+
+    // Factory returning a valid resource after stop_requested() retains it Ready.
+    std::latch late_entered(1), late_release(1);
+    CHECK(manager.register_resource(
+        {.id = "late_finish", .memory = {30, 15, 10}, .cancellable_factory = [&](std::stop_token) {
+             late_entered.count_down();
+             late_release.wait();
+             return std::make_unique<FakeResource>(live);
+         }}));
+    std::stop_source late_src;
+    ResourceManager::AcquireResult late_res{AcquireError::None, {}};
+    std::jthread late_loader(
+        [&] { late_res = manager.acquire("late_finish", late_src.get_token()); });
+    late_entered.wait();
+    late_src.request_stop();
+    late_release.count_down();
+    late_loader.join();
+    CHECK(!late_res && late_res.error == AcquireError::Cancelled);
+    CHECK(live == 1 && manager.state("late_finish") == ResourceState::Ready);
+    CHECK(manager.memory().reserved == 30);
+    {
+        auto warm = manager.acquire("late_finish");
+        CHECK(warm && manager.memory().reserved == 40);
+    }
+    CHECK(manager.unload("late_finish") && live == 0);
+
+    // Stop requested while evict_for() is unlocking aborts before invoking the target factory.
+    std::latch evict_entered(1), evict_resume(1);
+    std::atomic<int> target_loads{0};
+    CHECK(manager.register_resource({"victim", {60, 0, 0}, [&] {
+                                         return std::make_unique<SlowDestructor>(evict_entered,
+                                                                                 evict_resume);
+                                     }}));
+    CHECK(manager.register_resource(
+        {.id = "target", .memory = {60, 0, 0}, .cancellable_factory = [&](std::stop_token) {
+             target_loads.fetch_add(1, std::memory_order_relaxed);
+             return std::make_unique<FakeResource>(live);
+         }}));
+    CHECK(manager.acquire("victim"));
+    std::stop_source evict_stop;
+    ResourceManager::AcquireResult evict_res{AcquireError::None, {}};
+    std::jthread evict_acquirer(
+        [&] { evict_res = manager.acquire("target", evict_stop.get_token()); });
+    evict_entered.wait();
+    evict_stop.request_stop();
+    evict_resume.count_down();
+    evict_acquirer.join();
+    CHECK(!evict_res && evict_res.error == AcquireError::Cancelled);
+    CHECK(target_loads.load() == 0 && manager.memory().reserved == 0);
+
+    const auto final_stats = manager.stats();
+    CHECK(final_stats.acquire_misses == final_stats.loads_succeeded + final_stats.loads_failed);
+    CHECK(final_stats.acquire_hits == 1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -826,7 +980,8 @@ int main(int argc, char** argv) {
         {"unregister_during_eviction", unregister_during_eviction},
         {"set_estimate", set_estimate},
         {"set_estimate_transitions", set_estimate_transitions},
-        {"manager_stats", manager_stats}};
+        {"manager_stats", manager_stats},
+        {"cancellable_factory_lifecycle", cancellable_factory_lifecycle}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;

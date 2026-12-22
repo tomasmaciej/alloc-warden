@@ -13,6 +13,15 @@
     void destroy(java.lang.Object);
 }
 
+-keep interface io.github.tomasmaciej.allocwarden.NativeCancellableResourceAdapter {
+    java.lang.Object load(long);
+    void destroy(java.lang.Object);
+}
+-keepclassmembers class * implements io.github.tomasmaciej.allocwarden.NativeCancellableResourceAdapter {
+    java.lang.Object load(long);
+    void destroy(java.lang.Object);
+}
+
 -keep interface io.github.tomasmaciej.allocwarden.NativeTaskCallback {
     int execute(java.lang.Object, long);
     void onComplete(int, int, int);

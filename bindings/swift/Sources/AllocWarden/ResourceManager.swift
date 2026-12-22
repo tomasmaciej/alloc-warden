@@ -24,6 +24,10 @@ internal class AnyResourceLifecycleBox: @unchecked Sendable {
         nil
     }
 
+    func loadCancellableErased(_ stopToken: OpaquePointer?) -> UnsafeMutableRawPointer? {
+        nil
+    }
+
     func destroyErased(_ rawResource: UnsafeMutableRawPointer) {}
 }
 
@@ -59,12 +63,64 @@ private final class TypedResourceLifecycleBox<T: Sendable>: AnyResourceLifecycle
     }
 }
 
+private final class TypedCancellableResourceLifecycleBox<T: Sendable>: AnyResourceLifecycleBox,
+    @unchecked Sendable
+{
+    private let loadFn: @Sendable (StopToken) throws -> T?
+    private let destroyFn: @Sendable (T) -> Void
+
+    init(
+        load: @escaping @Sendable (StopToken) throws -> T?,
+        destroy: @escaping @Sendable (T) -> Void
+    ) {
+        self.loadFn = load
+        self.destroyFn = destroy
+    }
+
+    override func loadCancellableErased(
+        _ stopToken: OpaquePointer?
+    ) -> UnsafeMutableRawPointer? {
+        guard let stopToken else {
+            return nil
+        }
+        let token = StopToken(rawHandle: stopToken)
+        defer { token.invalidate() }
+        do {
+            guard let value = try loadFn(token) else {
+                return nil
+            }
+            let box: AnyResourceValueBox = TypedResourceValueBox(value)
+            return Unmanaged.passRetained(box).toOpaque()
+        } catch {
+            return nil
+        }
+    }
+
+    override func destroyErased(_ rawResource: UnsafeMutableRawPointer) {
+        let box = Unmanaged<AnyResourceValueBox>.fromOpaque(rawResource).takeRetainedValue()
+        if let typed = box as? TypedResourceValueBox<T> {
+            destroyFn(typed.value)
+        }
+    }
+}
+
 private func cResourceLoad(_ context: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? {
     guard let context else {
         return nil
     }
     let lifecycle = Unmanaged<AnyResourceLifecycleBox>.fromOpaque(context).takeUnretainedValue()
     return lifecycle.loadErased()
+}
+
+private func cResourceLoadEx(
+    _ context: UnsafeMutableRawPointer?,
+    _ stop: OpaquePointer?
+) -> UnsafeMutableRawPointer? {
+    guard let context else {
+        return nil
+    }
+    let lifecycle = Unmanaged<AnyResourceLifecycleBox>.fromOpaque(context).takeUnretainedValue()
+    return lifecycle.loadCancellableErased(stop)
 }
 
 private func cResourceDestroy(
@@ -238,6 +294,51 @@ public final class ResourceManager: @unchecked Sendable {
         // objects are released outside locks on registration failure.
         withExtendedLifetime(box) {}
         try checkStatus(status, operation: "register('\(id)')")
+    }
+
+    /// Registers a resource with a cooperative cancellable `load` closure receiving a borrowed
+    /// `StopToken`.
+    ///
+    /// Return `nil` or throw from `load` to abort loading when cancellation is observed. Any
+    /// `StopCallbackRegistration` created during `load` is deterministically cleaned up when
+    /// `load` returns, and the `StopToken` is invalidated afterwards.
+    public func registerCancellable<T: Sendable>(
+        id: String,
+        estimate: MemoryEstimate,
+        load: @escaping @Sendable (StopToken) throws -> T?,
+        destroy: @escaping @Sendable (T) -> Void = { _ in }
+    ) throws {
+        try validateResourceID(id)
+        let key = Array(id.utf8)
+        let box: AnyResourceLifecycleBox = TypedCancellableResourceLifecycleBox(
+            load: load,
+            destroy: destroy
+        )
+        let rawContext = Unmanaged.passUnretained(box).toOpaque()
+
+        let status: aw_status = try handle.use { managerPtr in
+            retention.withLock { boxes in
+                if boxes[key] != nil {
+                    return Int32(AW_ALREADY_REGISTERED)
+                }
+                boxes[key] = box
+                let regStatus = id.withCString { cId in
+                    var spec = aw_resource_spec_ex()
+                    spec.id = cId
+                    spec.memory = estimate.cValue
+                    spec.load = cResourceLoadEx
+                    spec.destroy = cResourceDestroy
+                    spec.context = rawContext
+                    return aw_manager_register_ex(managerPtr, &spec)
+                }
+                if regStatus != Int32(AW_OK) {
+                    _ = boxes.removeValue(forKey: key)
+                }
+                return regStatus
+            }
+        }
+        withExtendedLifetime(box) {}
+        try checkStatus(status, operation: "registerCancellable('\(id)')")
     }
 
     /// Removes an unloaded resource from the catalog and releases its retained lifecycle closures.

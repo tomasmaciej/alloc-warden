@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 
 #include "alloc_warden/memory_governor.hpp"
@@ -26,10 +27,16 @@ class Resource {
 // thread-affine providers must marshal their native operations to their own executor.
 using ResourceFactory = std::function<std::unique_ptr<Resource>()>;
 
+// Cooperative cancellable factory variant. Receives a stop token that is signaled when the
+// driving acquire/task is cancelled. On cancellation, clean up partial initialization and return
+// nullptr (or throw). Any registered std::stop_callback must be destroyed before returning.
+using CancellableResourceFactory = std::function<std::unique_ptr<Resource>(std::stop_token)>;
+
 struct ResourceSpec {
     std::string id;
     MemoryEstimate memory;
-    ResourceFactory factory;
+    ResourceFactory factory = {};
+    CancellableResourceFactory cancellable_factory = {};
 };
 
 enum class ResourceState { Unloaded, Ready, InUse, Loading, Unloading };

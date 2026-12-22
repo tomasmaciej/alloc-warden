@@ -836,6 +836,138 @@ void stress_hysteresis_and_stats_contention() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void stress_cancellable_factory_contention() {
+    constexpr int kResources = 6;
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 120;
+    constexpr int kTotal = kProducers * kPerProducer;
+
+    std::atomic<int> live{0};
+    std::atomic<int> load_aborts{0};
+    std::atomic<int> load_stop_cbs{0};
+    std::atomic<bool> done{false};
+
+    auto manager = std::make_shared<ResourceManager>(320, EvictionPolicy::LeastRecentlyUsed);
+    for (int i = 0; i < kResources; ++i) {
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager->register_resource(
+            {.id = "cf-" + std::to_string(i),
+             .memory = {64, 16, 16},
+             .cancellable_factory = [&live, &load_aborts, &load_stop_cbs,
+                                     tag](std::stop_token stop) -> std::unique_ptr<Resource> {
+                 std::atomic<bool> cb_fired{false};
+                 std::stop_callback cb(stop, [&] {
+                     cb_fired.store(true, std::memory_order_release);
+                     load_stop_cbs.fetch_add(1, std::memory_order_relaxed);
+                 });
+                 for (int step = 0; step < 12; ++step) {
+                     if (stop.stop_requested()) {
+                         load_aborts.fetch_add(1, std::memory_order_relaxed);
+                         return nullptr;
+                     }
+                     if ((step & 3) == 0) {
+                         std::this_thread::yield();
+                     }
+                 }
+                 (void)cb_fired.load(std::memory_order_acquire);
+                 return std::make_unique<TrackedResource>(live, tag);
+             }}));
+    }
+
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4, .max_pending_tasks = 128});
+
+    std::mutex handles_mutex;
+    std::vector<TaskScheduler::TaskHandle> all_handles;
+    all_handles.reserve(kTotal);
+    std::atomic<int> producers_done{0};
+    std::latch start_gate(kProducers + 3);
+
+    std::vector<std::jthread> producers;
+    producers.reserve(kProducers);
+    for (int p = 0; p < kProducers; ++p) {
+        producers.emplace_back([&, p] {
+            std::mt19937_64 rng(std::uint64_t{0xCFAC0000u} + static_cast<std::uint64_t>(p));
+            std::uniform_int_distribution<int> pick(0, kResources - 1);
+            start_gate.arrive_and_wait();
+            for (int i = 0; i < kPerProducer; ++i) {
+                const int idx = pick(rng);
+                auto h = scheduler.submit(
+                    "cf-" + std::to_string(idx),
+                    [idx](Resource& res, std::stop_token stop) {
+                        auto* typed = dynamic_cast<TrackedResource*>(&res);
+                        CHECK(typed != nullptr &&
+                              typed->tag() == static_cast<std::uint64_t>(idx + 1));
+                        if (!stop.stop_requested()) {
+                            std::this_thread::yield();
+                        }
+                    },
+                    static_cast<TaskPriority>(i % 3));
+                {
+                    std::lock_guard lock(handles_mutex);
+                    all_handles.push_back(std::move(h));
+                }
+            }
+            producers_done.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    std::vector<std::jthread> cancellers;
+    cancellers.reserve(2);
+    for (int c = 0; c < 2; ++c) {
+        cancellers.emplace_back([&, c] {
+            std::mt19937_64 rng(std::uint64_t{0xAB047000u} + static_cast<std::uint64_t>(c));
+            start_gate.arrive_and_wait();
+            while (producers_done.load(std::memory_order_acquire) < kProducers) {
+                std::optional<TaskScheduler::TaskHandle> target;
+                {
+                    std::lock_guard lock(handles_mutex);
+                    if (!all_handles.empty()) {
+                        const auto idx = static_cast<std::size_t>(rng() % all_handles.size());
+                        target.emplace(all_handles[idx]);
+                    }
+                }
+                if (target) {
+                    (void)target->cancel();
+                }
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    std::jthread trimmer([&] {
+        start_gate.arrive_and_wait();
+        while (!done.load(std::memory_order_acquire)) {
+            (void)manager->trim_idle();
+            check_snapshot_invariants(manager->memory());
+            std::this_thread::yield();
+        }
+    });
+
+    producers.clear();
+    cancellers.clear();
+    for (auto& h : all_handles) {
+        const auto res = h.result().get();
+        CHECK(res.status == TaskStatus::Completed || res.status == TaskStatus::Cancelled ||
+              res.status == TaskStatus::ResourceUnavailable || res.status == TaskStatus::QueueFull);
+    }
+    done.store(true, std::memory_order_release);
+    trimmer.join();
+
+    const auto ms = manager->stats();
+    CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
+    const auto ss = scheduler.stats();
+    CHECK(ss.submitted == static_cast<std::uint64_t>(kTotal));
+    CHECK(ss.pending_current == 0 && ss.running_current == 0);
+    CHECK(ss.submitted == ss.completed + ss.cancelled + ss.failed + ss.resource_unavailable +
+                              ss.queue_full + ss.stopped);
+    CHECK(load_aborts.load(std::memory_order_relaxed) >= 0);
+    CHECK(load_stop_cbs.load(std::memory_order_relaxed) >= 0);
+
+    (void)manager->trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager->memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -847,6 +979,7 @@ int main(int argc, char** argv) {
         {"stress_scheduler_burst_queue", stress_scheduler_burst_queue},
         {"stress_unregister_set_estimate_contention", stress_unregister_set_estimate_contention},
         {"stress_hysteresis_and_stats_contention", stress_hysteresis_and_stats_contention},
+        {"stress_cancellable_factory_contention", stress_cancellable_factory_contention},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

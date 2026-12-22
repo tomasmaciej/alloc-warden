@@ -6,6 +6,12 @@ internal interface NativeResourceAdapter {
     fun destroy(resource: Any)
 }
 
+internal interface NativeCancellableResourceAdapter {
+    fun load(stopTokenHandle: Long): Any?
+
+    fun destroy(resource: Any)
+}
+
 internal interface NativeTaskCallback {
     fun execute(resource: Any, stopTokenHandle: Long): Int
 

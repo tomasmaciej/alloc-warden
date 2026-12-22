@@ -43,7 +43,7 @@ jobs:
           fi
           count="$(nm -gU "$lib" | awk 'NF >= 3 && $3 ~ /^_aw_/' | wc -l | tr -d ' ')"
           echo "Exported Mach-O _aw_* symbols: $count"
-          test "$count" -eq 40
+          test "$count" -eq 41
       - name: Verify install, module.modulemap, and find_package consumer
         run: |
           prefix="/tmp/aw-install-macos"

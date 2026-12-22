@@ -30,6 +30,7 @@ AW_API uint32_t aw_abi_version(void);
 
 typedef struct aw_manager aw_manager;
 typedef struct aw_lease aw_lease;
+typedef struct aw_stop_token aw_stop_token;
 
 /* Fixed-width types, not compiler-dependent C enum layouts. */
 typedef int32_t aw_status;
@@ -46,7 +47,8 @@ enum {
     AW_INTERNAL_ERROR = 9,
     AW_TIMEOUT = 10,
     AW_UNSUPPORTED = 11,
-    AW_ESTIMATE_REJECTED = 12
+    AW_ESTIMATE_REJECTED = 12,
+    AW_CANCELLED = 13
 };
 
 typedef int32_t aw_eviction_policy;
@@ -89,6 +91,20 @@ typedef struct aw_resource_spec {
     void* context;
 } aw_resource_spec;
 
+/* Cooperative cancellable load variant. The stop token is always non-NULL and
+ * borrowed strictly for the dynamic extent of load. Any aw_stop_callback
+ * registered on it must be destroyed before load returns. On cancellation,
+ * clean up partial initialization and return NULL. */
+typedef void* (*aw_resource_load_ex_fn)(void* context, const aw_stop_token* stop);
+
+typedef struct aw_resource_spec_ex {
+    const char* id;
+    aw_memory_estimate memory;
+    aw_resource_load_ex_fn load;
+    aw_resource_destroy_fn destroy;
+    void* context;
+} aw_resource_spec_ex;
+
 /* Handles are owned by the caller and must be destroyed exactly once. NULL
  * destruction is a no-op. Calls on a live manager are thread-safe; destroying
  * it requires all manager calls to have returned. Leases may outlive it and
@@ -105,6 +121,10 @@ AW_API void aw_manager_destroy(aw_manager* manager);
  * outstanding lease and scheduler from it are destroyed. On registration failure no callback
  * is invoked. Registering an ID does not load it. */
 AW_API aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec);
+/* Registers a resource with a cooperative cancellable load callback receiving a
+ * borrowed aw_stop_token. Follows the same lifetime and ownership rules as
+ * aw_manager_register. */
+AW_API aw_status aw_manager_register_ex(aw_manager* manager, const aw_resource_spec_ex* spec);
 /* Removes an unloaded resource from the manager catalog. Returns AW_UNKNOWN_RESOURCE
  * or AW_BUSY if the resource is loaded (Ready/InUse) or transitioning (Loading/Unloading).
  * Once AW_OK is returned, the registration's callbacks and context are no longer retained
@@ -147,7 +167,6 @@ AW_API void aw_lease_destroy(aw_lease* lease);
  * workers. Destruction must not race with calls on the same handle. */
 typedef struct aw_scheduler aw_scheduler;
 typedef struct aw_task aw_task;
-typedef struct aw_stop_token aw_stop_token;
 typedef struct aw_stop_callback aw_stop_callback;
 typedef int32_t aw_task_priority;
 enum { AW_PRIORITY_LOW = 0, AW_PRIORITY_NORMAL = 1, AW_PRIORITY_HIGH = 2 };

@@ -16,6 +16,7 @@ public enum AllocWardenStatus: Int32, CaseIterable, Sendable, Equatable, Hashabl
     case timeout = 10
     case unsupported = 11
     case estimateRejected = 12
+    case cancelled = 13
 
     public static func fromCode(_ code: Int32) -> AllocWardenStatus {
         AllocWardenStatus(rawValue: code) ?? .internalError

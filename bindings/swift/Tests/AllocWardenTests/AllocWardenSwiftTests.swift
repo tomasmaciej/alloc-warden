@@ -21,8 +21,8 @@ final class AllocWardenSwiftTests: XCTestCase {
     func testFullCAbiEnumParityMatrix() {
         XCTAssertEqual(AllocWarden.abiVersion, UInt32(AW_ABI_VERSION))
 
-        // All 13 AllocWardenStatus codes
-        XCTAssertEqual(AllocWardenStatus.allCases.count, 13)
+        // All 14 AllocWardenStatus codes
+        XCTAssertEqual(AllocWardenStatus.allCases.count, 14)
         XCTAssertEqual(AllocWardenStatus.ok.rawValue, Int32(AW_OK))
         XCTAssertEqual(AllocWardenStatus.invalidArgument.rawValue, Int32(AW_INVALID_ARGUMENT))
         XCTAssertEqual(AllocWardenStatus.unknownResource.rawValue, Int32(AW_UNKNOWN_RESOURCE))
@@ -36,6 +36,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertEqual(AllocWardenStatus.timeout.rawValue, Int32(AW_TIMEOUT))
         XCTAssertEqual(AllocWardenStatus.unsupported.rawValue, Int32(AW_UNSUPPORTED))
         XCTAssertEqual(AllocWardenStatus.estimateRejected.rawValue, Int32(AW_ESTIMATE_REJECTED))
+        XCTAssertEqual(AllocWardenStatus.cancelled.rawValue, Int32(AW_CANCELLED))
 
         // EvictionPolicy
         XCTAssertEqual(EvictionPolicy.manual.rawValue, Int32(AW_EVICTION_MANUAL))
@@ -1227,5 +1228,83 @@ final class AllocWardenSwiftTests: XCTestCase {
 
         _ = try manager.trimIdle()
         XCTAssertEqual(liveCount.current, 0)
+    }
+
+    func testRegisterCancellableValidationNilReturnAndUnregister() throws {
+        let destroys = LockedCounter()
+        let leakedToken = LockedBox<StopToken?>(nil)
+
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+
+        XCTAssertThrowsError(
+            try manager.registerCancellable(
+                id: "",
+                estimate: try MemoryEstimate(residentBytes: 64),
+                load: { _ in DummyModel("empty") }
+            )
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try manager.registerCancellable(
+                id: "bad\0id",
+                estimate: try MemoryEstimate(residentBytes: 64),
+                load: { _ in DummyModel("bad") }
+            )
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+
+        try manager.registerCancellable(
+            id: "cancellable",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { stop in
+                leakedToken.set(stop)
+                XCTAssertFalse(try stop.isStopRequested)
+                return DummyModel("ok")
+            },
+            destroy: { _ in destroys.increment() }
+        )
+        XCTAssertThrowsError(
+            try manager.registerCancellable(
+                id: "cancellable",
+                estimate: try MemoryEstimate(residentBytes: 1024),
+                load: { _ in DummyModel("dup") }
+            )
+        ) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .alreadyRegistered)
+        }
+
+        try manager.withLease(id: "cancellable", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "ok")
+        }
+        if let token = leakedToken.get() {
+            XCTAssertThrowsError(try token.isStopRequested) { err in
+                XCTAssertEqual(err as? AllocWardenError, .stopTokenInvalidated)
+            }
+            XCTAssertThrowsError(try token.registerCallback {}) { err in
+                XCTAssertEqual(err as? AllocWardenError, .stopTokenInvalidated)
+            }
+        } else {
+            XCTFail("Expected StopToken to be passed to load")
+        }
+
+        try manager.unload(id: "cancellable")
+        XCTAssertEqual(destroys.current, 1)
+        try manager.unregister(id: "cancellable")
+
+        try manager.registerCancellable(
+            id: "returns-nil",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { _ -> DummyModel? in nil }
+        )
+        XCTAssertThrowsError(try manager.acquire(id: "returns-nil", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .loadFailed)
+        }
     }
 }

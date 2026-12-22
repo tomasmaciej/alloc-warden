@@ -47,6 +47,25 @@ private class ResourceLifecycleAdapter<T : Any>(
     }
 }
 
+private class CancellableResourceLifecycleAdapter<T : Any>(
+    private val loadFn: (StopToken) -> T?,
+    private val destroyFn: (T) -> Unit,
+) : NativeCancellableResourceAdapter {
+    override fun load(stopTokenHandle: Long): Any? {
+        val token = StopToken(stopTokenHandle)
+        return try {
+            loadFn(token)
+        } finally {
+            token.invalidate()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun destroy(resource: Any) {
+        destroyFn(resource as T)
+    }
+}
+
 class ResourceManager internal constructor(
     private val handle: NativeHandle,
 ) : AutoCloseable {
@@ -72,6 +91,27 @@ class ResourceManager internal constructor(
             )
         }
         checkStatus(status, "registerResource('$id')")
+    }
+
+    fun <T : Any> registerCancellable(
+        id: String,
+        estimate: MemoryEstimate,
+        load: (StopToken) -> T?,
+        destroy: (T) -> Unit,
+    ) {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val adapter = CancellableResourceLifecycleAdapter(load, destroy)
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeRegisterCancellableResource(
+                managerHandle = managerHandle,
+                id = id,
+                residentBytes = estimate.residentBytes,
+                initializationExtraBytes = estimate.initializationExtraBytes,
+                workingExtraBytes = estimate.workingExtraBytes,
+                lifecycleAdapter = adapter,
+            )
+        }
+        checkStatus(status, "registerCancellableResource('$id')")
     }
 
     fun unregister(id: String) {

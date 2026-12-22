@@ -728,4 +728,73 @@ class AllocWardenKotlinTest {
         }
         assertEquals(0, liveCount.get(), "All loaded JNI resources must be destroyed")
     }
+
+    @Test
+    fun registerCancellableValidatesDuplicatesNullReturnAndUnregister() {
+        val destroys = AtomicInteger(0)
+        assertEquals(13, AllocWardenStatus.CANCELLED.code)
+
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            assertFailsWith<IllegalArgumentException> {
+                manager.registerCancellable(
+                    id = "",
+                    estimate = MemoryEstimate(residentBytes = 64L),
+                    load = { DummyModel("empty") },
+                    destroy = {},
+                )
+            }
+            assertEquals(
+                AllocWardenStatus.INVALID_ARGUMENT,
+                assertFailsWith<AllocWardenException> {
+                    manager.registerCancellable(
+                        id = "bad\u0000id",
+                        estimate = MemoryEstimate(residentBytes = 64L),
+                        load = { DummyModel("bad") },
+                        destroy = {},
+                    )
+                }.status,
+            )
+
+            manager.registerCancellable(
+                id = "cancellable",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { stop ->
+                    assertFalse(stop.isStopRequested)
+                    DummyModel("ok")
+                },
+                destroy = { destroys.incrementAndGet() },
+            )
+            assertEquals(
+                AllocWardenStatus.ALREADY_REGISTERED,
+                assertFailsWith<AllocWardenException> {
+                    manager.registerCancellable(
+                        id = "cancellable",
+                        estimate = MemoryEstimate(residentBytes = 1024L),
+                        load = { DummyModel("dup") },
+                        destroy = {},
+                    )
+                }.status,
+            )
+
+            manager.useLease<DummyModel, Unit>("cancellable") { model ->
+                assertEquals("ok", model.name)
+            }
+            manager.unload("cancellable")
+            assertEquals(1, destroys.get())
+            manager.unregister("cancellable")
+
+            manager.registerCancellable<DummyModel>(
+                id = "returns-null",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { null },
+                destroy = {},
+            )
+            assertEquals(
+                AllocWardenStatus.LOAD_FAILED,
+                assertFailsWith<AllocWardenException> {
+                    manager.acquire<DummyModel>("returns-null")
+                }.status,
+            )
+        }
+    }
 }

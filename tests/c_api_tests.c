@@ -17,6 +17,7 @@ _Static_assert(sizeof(aw_resource_state) == 4, "state ABI");
 _Static_assert(sizeof(aw_eviction_policy) == 4, "policy ABI");
 _Static_assert(sizeof(aw_memory_estimate) == 24, "estimate ABI");
 _Static_assert(sizeof(aw_memory_snapshot) == 24, "snapshot ABI");
+_Static_assert(sizeof(aw_resource_spec_ex) == sizeof(aw_resource_spec), "spec_ex ABI");
 
 typedef struct fixture {
     unsigned loads;
@@ -81,7 +82,7 @@ static void check_state(const aw_manager* manager, const char* id, aw_resource_s
 
 static void test_version(void) {
     CHECK(aw_abi_version() == AW_ABI_VERSION && AW_ABI_VERSION == 1);
-    CHECK(AW_OK == 0 && AW_MEMORY_PRESSURE == 6 && AW_INTERNAL_ERROR == 9);
+    CHECK(AW_OK == 0 && AW_MEMORY_PRESSURE == 6 && AW_INTERNAL_ERROR == 9 && AW_CANCELLED == 13);
     CHECK(AW_RESOURCE_UNLOADED == 0 && AW_RESOURCE_UNLOADING == 4);
 }
 
@@ -297,6 +298,57 @@ static void test_unregister(void) {
     CHECK(a.loads == 1 && a.destroys == 1 && b.loads == 1 && b.destroys == 1);
 }
 
+static void noop_stop_cb(void* context) {
+    (void)context;
+}
+
+static void* load_resource_ex(void* context, const aw_stop_token* stop) {
+    uint32_t requested = 99;
+    aw_stop_callback* cb = NULL;
+    CHECK(stop != NULL);
+    CHECK(aw_stop_requested(stop, &requested) == AW_OK && requested == 0);
+    CHECK(aw_stop_callback_register(stop, noop_stop_cb, NULL, &cb) == AW_OK && cb != NULL);
+    aw_stop_callback_destroy(cb);
+    return load_resource(context);
+}
+
+static void test_register_ex(void) {
+    fixture f = {0};
+    aw_manager* manager = manager_create(100, AW_EVICTION_MANUAL);
+    aw_resource_spec_ex spec = {
+        "cancellable", {40, 20, 10}, load_resource_ex, destroy_resource, &f};
+
+    CHECK(aw_manager_register_ex(NULL, &spec) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_register_ex(manager, NULL) == AW_INVALID_ARGUMENT);
+    spec.id = NULL;
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_INVALID_ARGUMENT);
+    spec.id = "";
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_INVALID_ARGUMENT);
+    spec.id = "cancellable";
+    spec.load = NULL;
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_INVALID_ARGUMENT);
+    spec.load = load_resource_ex;
+    spec.destroy = NULL;
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_INVALID_ARGUMENT);
+    spec.destroy = destroy_resource;
+    spec.memory.resident = UINT64_MAX;
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_INVALID_ARGUMENT);
+
+    spec.memory = (aw_memory_estimate){40, 20, 10};
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_OK);
+    CHECK(aw_manager_register_ex(manager, &spec) == AW_ALREADY_REGISTERED);
+
+    aw_lease* lease = acquire(manager, "cancellable");
+    void* native = NULL;
+    CHECK(aw_lease_get(lease, &native) == AW_OK && *(unsigned*)native == 42);
+    aw_lease_destroy(lease);
+    CHECK(f.loads == 1 && f.destroys == 0);
+    CHECK(aw_manager_unload(manager, "cancellable") == AW_OK);
+    CHECK(f.destroys == 1);
+    CHECK(aw_manager_unregister(manager, "cancellable") == AW_OK);
+    aw_manager_destroy(manager);
+}
+
 int main(int argc, char** argv) {
     const struct {
         const char* name;
@@ -310,7 +362,8 @@ int main(int argc, char** argv) {
                  {"c_api_lease_lifetime", test_lease_lifetime},
                  {"c_api_descriptor_copy", test_descriptor_copy},
                  {"c_api_trim", test_trim},
-                 {"c_api_unregister", test_unregister}};
+                 {"c_api_unregister", test_unregister},
+                 {"c_api_register_ex", test_register_ex}};
     CHECK(argc == 2);
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
         if (strcmp(argv[1], tests[i].name) == 0) {
