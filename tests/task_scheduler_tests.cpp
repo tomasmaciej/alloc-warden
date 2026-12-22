@@ -719,6 +719,67 @@ void scheduler_stats() {
                               st.queue_full + st.stopped);
 }
 
+void scheduler_cancellable_factory() {
+    auto manager = std::make_shared<ResourceManager>(100);
+    std::latch entered(1), stop_fired(1);
+    std::atomic<int> load_attempts{0};
+    std::atomic<int> body_calls{0};
+    std::atomic<bool> block_next{true};
+
+    CHECK(manager->register_resource(
+        {.id = "heavy",
+         .memory = {40, 20, 10},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             load_attempts.fetch_add(1, std::memory_order_relaxed);
+             if (block_next.load(std::memory_order_acquire)) {
+                 std::stop_callback cb(stop, [&] { stop_fired.count_down(); });
+                 entered.count_down();
+                 stop_fired.wait();
+                 if (stop.stop_requested()) {
+                     return nullptr;
+                 }
+             }
+             return std::make_unique<Resource>();
+         }}));
+
+    TaskScheduler scheduler(manager);
+    auto cancelled_task =
+        scheduler.submit("heavy", [&](Resource&, std::stop_token) { ++body_calls; });
+    entered.wait();
+    CHECK(manager->state("heavy") == ResourceState::Loading);
+    CHECK(cancelled_task.cancel());
+    CHECK(result(cancelled_task).status == TaskStatus::Cancelled);
+    CHECK(load_attempts.load() == 1 && body_calls.load() == 0);
+    CHECK(manager->state("heavy") == ResourceState::Unloaded);
+    CHECK(manager->memory().reserved == 0);
+
+    // Subsequent task on the same resource loads normally and completes.
+    block_next.store(false, std::memory_order_release);
+    auto ok_task = scheduler.submit("heavy", [&](Resource&, std::stop_token) { ++body_calls; });
+    completed(ok_task);
+    CHECK(load_attempts.load() == 2 && body_calls.load() == 1);
+    CHECK(manager->state("heavy") == ResourceState::Ready);
+    CHECK(manager->unload("heavy"));
+
+    // request_stop() also interrupts a cancellable factory mid-load.
+    std::latch stop_entered(1), stop_woken(1);
+    CHECK(manager->register_resource(
+        {.id = "heavy2",
+         .memory = {40, 20, 10},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             std::stop_callback cb(stop, [&] { stop_woken.count_down(); });
+             stop_entered.count_down();
+             stop_woken.wait();
+             return nullptr;
+         }}));
+    auto stopping_task = scheduler.submit("heavy2", noop);
+    stop_entered.wait();
+    scheduler.request_stop();
+    CHECK(result(stopping_task).status == TaskStatus::Cancelled);
+    CHECK(manager->state("heavy2") == ResourceState::Unloaded);
+    CHECK(manager->memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -744,6 +805,7 @@ int main(int argc, char** argv) {
         {"scheduler_concurrent_stop", scheduler_concurrent_stop},
         {"scheduler_large_queue_priority", scheduler_large_queue_priority},
         {"scheduler_stats", scheduler_stats},
+        {"scheduler_cancellable_factory", scheduler_cancellable_factory},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

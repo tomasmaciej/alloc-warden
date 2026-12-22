@@ -472,4 +472,85 @@ class TaskSchedulerCoroutineTest {
                 }
         }
     }
+
+    @Test
+    fun cancellableResourceFactoryAbortsMidLoadOnCoroutineCancelAndInvalidatesStopToken() = runBlocking {
+        val loadStarted = CountDownLatch(1)
+        val stopFired = CountDownLatch(1)
+        val loadCalls = AtomicInteger(0)
+        val bodyCalls = AtomicInteger(0)
+        val leakedToken = AtomicReference<StopToken?>(null)
+        val blockFirstLoad = AtomicBoolean(true)
+
+        AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
+            manager.registerCancellable(
+                id = "heavy-model",
+                estimate = MemoryEstimate(
+                    residentBytes = 4L * 1024 * 1024,
+                    initializationExtraBytes = 2L * 1024 * 1024,
+                    workingExtraBytes = 1L * 1024 * 1024,
+                ),
+                load = { stop ->
+                    leakedToken.set(stop)
+                    loadCalls.incrementAndGet()
+                    if (blockFirstLoad.get()) {
+                        stop.registerCallback { stopFired.countDown() }.use {
+                            loadStarted.countDown()
+                            assertTrue(stopFired.await(5, TimeUnit.SECONDS))
+                        }
+                        if (stop.isStopRequested) {
+                            return@registerCancellable null
+                        }
+                    }
+                    FakeEngine("loaded-ok")
+                },
+                destroy = {},
+            )
+
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 8))
+                .use { scheduler ->
+                    val job = async(Dispatchers.Default) {
+                        scheduler.execute<FakeEngine, String>("heavy-model") { engine, _ ->
+                            bodyCalls.incrementAndGet()
+                            engine.tag
+                        }
+                    }
+                    assertTrue(loadStarted.await(5, TimeUnit.SECONDS))
+                    assertEquals(ResourceState.LOADING, manager.state("heavy-model"))
+
+                    job.cancel()
+                    assertFailsWith<CancellationException> {
+                        job.await()
+                    }
+
+                    // Wait briefly for the worker to finish cleanup back to UNLOADED.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (manager.state("heavy-model") != ResourceState.UNLOADED &&
+                        System.nanoTime() < deadline
+                    ) {
+                        Thread.sleep(1)
+                    }
+                    assertEquals(ResourceState.UNLOADED, manager.state("heavy-model"))
+                    assertEquals(0L, manager.memory().reservedBytes)
+                    assertEquals(1, loadCalls.get())
+                    assertEquals(0, bodyCalls.get())
+
+                    // Leaked StopToken from load() must be invalidated.
+                    val token = assertNotNull(leakedToken.get())
+                    assertFailsWith<IllegalStateException> { token.isStopRequested }
+                    assertFailsWith<IllegalStateException> { token.registerCallback {} }
+
+                    // Subsequent load succeeds normally.
+                    blockFirstLoad.set(false)
+                    val ok = scheduler.execute<FakeEngine, String>("heavy-model") { engine, _ ->
+                        bodyCalls.incrementAndGet()
+                        engine.tag
+                    }
+                    val completed = assertIs<TaskOutcome.Completed<String>>(ok)
+                    assertEquals("loaded-ok", completed.value)
+                    assertEquals(2, loadCalls.get())
+                    assertEquals(1, bodyCalls.get())
+                }
+        }
+    }
 }

@@ -53,6 +53,12 @@ public final class NativeBridge {
                                                      long workingExtraBytes,
                                                      Object lifecycleAdapter);
 
+    public static native int nativeRegisterCancellableResource(long managerHandle, String id,
+                                                                long residentBytes,
+                                                                long initializationExtraBytes,
+                                                                long workingExtraBytes,
+                                                                Object lifecycleAdapter);
+
     public static native int nativeUnregisterResource(long managerHandle, String id);
 
     public static native int nativeAcquireResource(long managerHandle, String id,

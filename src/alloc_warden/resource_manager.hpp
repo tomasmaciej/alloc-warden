@@ -6,13 +6,22 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 #include "alloc_warden/resource.hpp"
 
 namespace alloc_warden {
 
-enum class AcquireError { None, UnknownResource, Busy, BudgetExceeded, LoadFailed, MemoryPressure };
+enum class AcquireError {
+    None,
+    UnknownResource,
+    Busy,
+    BudgetExceeded,
+    LoadFailed,
+    MemoryPressure,
+    Cancelled
+};
 enum class UnloadError { None, UnknownResource, Busy };
 enum class UnregisterError { None, UnknownResource, Busy };
 enum class EstimateUpdateError { None, UnknownResource, Busy, Overflow };
@@ -83,7 +92,8 @@ class ResourceManager final {
     ResourceManager(const ResourceManager&) = delete;
     ResourceManager& operator=(const ResourceManager&) = delete;
 
-    // Rejects empty IDs, null factories, duplicate IDs and overflowing cold/working estimates.
+    // Rejects empty IDs, specs without exactly one factory (factory or cancellable_factory),
+    // duplicate IDs and overflowing cold/working estimates.
     [[nodiscard]] bool register_resource(ResourceSpec spec);
     // Removes an unloaded resource from the catalog and advances admission revision.
     // Rejects unknown, loaded (Ready/InUse) or transitioning (Loading/Unloading) resources.
@@ -93,7 +103,12 @@ class ResourceManager final {
     // Synchronous loading; returns Busy rather than waiting on an occupied/transitioning resource.
     // Batch LRU eviction avoids evicting idle entries when total reclaimable bytes are
     // insufficient at planning time; under concurrency, freed budget may be claimed by peers.
-    [[nodiscard]] AcquireResult acquire(const std::string& id);
+    // When stop is requested before loading starts, returns Cancelled without evicting or invoking
+    // the factory. When stop is requested during loading, a cancellable_factory receives the token;
+    // if the factory returns nullptr or throws, the resource stays Unloaded and Cancelled is
+    // returned. If a resource finishes loading after stop is requested, it is retained in Ready
+    // state (releasing transient extra memory) and Cancelled is returned.
+    [[nodiscard]] AcquireResult acquire(const std::string& id, std::stop_token stop = {});
     [[nodiscard]] UnloadError try_unload(const std::string& id);
     [[nodiscard]] bool unload(const std::string& id);
     [[nodiscard]] std::optional<MemoryEstimate> memory_estimate(const std::string& id) const;

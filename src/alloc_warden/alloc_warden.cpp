@@ -166,6 +166,8 @@ aw_status acquire_status(aw::AcquireError error) {
             return AW_LOAD_FAILED;
         case aw::AcquireError::MemoryPressure:
             return AW_MEMORY_PRESSURE;
+        case aw::AcquireError::Cancelled:
+            return AW_CANCELLED;
     }
     return AW_INTERNAL_ERROR;
 }
@@ -370,6 +372,38 @@ aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec)
                  }
                  return resource;
              }});
+        return registered ? AW_OK : AW_ALREADY_REGISTERED;
+    });
+}
+
+aw_status aw_manager_register_ex(aw_manager* manager, const aw_resource_spec_ex* spec) {
+    if (!manager || !spec || !valid_id(spec->id) || !spec->load || !spec->destroy) {
+        return AW_INVALID_ARGUMENT;
+    }
+    const auto cost = spec->memory;
+    if (std::max(cost.initialization_extra, cost.working_extra) >
+        std::numeric_limits<uint64_t>::max() - cost.resident) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        const auto load = spec->load;
+        const auto destroy = spec->destroy;
+        auto* context = spec->context;
+        aw::ResourceSpec cpp_spec;
+        cpp_spec.id = spec->id;
+        cpp_spec.memory = {cost.resident, cost.initialization_extra, cost.working_extra};
+        cpp_spec.cancellable_factory =
+            [load, destroy, context](std::stop_token token) -> std::unique_ptr<aw::Resource> {
+            // Allocate the wrapper before transferring ownership of the native object.
+            auto resource = std::make_unique<CallbackResource>(context, destroy);
+            const aw_stop_token stop{std::move(token)};
+            resource->native_ = load(context, &stop);
+            if (!resource->native_) {
+                return nullptr;
+            }
+            return resource;
+        };
+        const bool registered = manager->impl->register_resource(std::move(cpp_spec));
         return registered ? AW_OK : AW_ALREADY_REGISTERED;
     });
 }

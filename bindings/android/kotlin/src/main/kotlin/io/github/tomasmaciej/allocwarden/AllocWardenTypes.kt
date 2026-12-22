@@ -13,7 +13,8 @@ enum class AllocWardenStatus(val code: Int) {
     INTERNAL_ERROR(9),
     TIMEOUT(10),
     UNSUPPORTED(11),
-    ESTIMATE_REJECTED(12);
+    ESTIMATE_REJECTED(12),
+    CANCELLED(13);
 
     companion object {
         fun fromCode(code: Int): AllocWardenStatus =

@@ -651,4 +651,78 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
             }
         }
     }
+
+    func testCancellableResourceFactoryAbortsMidLoadOnTaskCancel() async throws {
+        let loadStarted = AsyncSignal()
+        let stopFired = DispatchSemaphore(value: 0)
+        defer { stopFired.signal() }
+        let loadCalls = LockedCounter()
+        let bodyCalls = LockedCounter()
+        let blockFirstLoad = LockedFlag(true)
+
+        let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
+        defer { manager.close() }
+
+        try manager.registerCancellable(
+            id: "heavy-model",
+            estimate: try MemoryEstimate(
+                residentBytes: 4 * 1024 * 1024,
+                initializationExtraBytes: 2 * 1024 * 1024,
+                workingExtraBytes: 1 * 1024 * 1024
+            ),
+            load: { stop -> FakeEngine? in
+                loadCalls.increment()
+                if blockFirstLoad.current {
+                    let reg = try stop.registerCallback { stopFired.signal() }
+                    defer { reg.close() }
+                    loadStarted.signal()
+                    _ = stopFired.wait(timeout: .now() + 5)
+                    if try stop.isStopRequested {
+                        return nil
+                    }
+                }
+                return FakeEngine("loaded-ok")
+            },
+            destroy: { _ in }
+        )
+
+        let scheduler = try manager.createScheduler(
+            options: try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 8)
+        )
+        defer { scheduler.close() }
+
+        let swiftTask = Task<TaskOutcome<String>, any Error> {
+            try await scheduler.execute(resourceID: "heavy-model", as: FakeEngine.self) { engine, _ in
+                bodyCalls.increment()
+                return engine.label
+            }
+        }
+
+        await loadStarted.wait()
+        XCTAssertEqual(try manager.state(id: "heavy-model"), .loading)
+        swiftTask.cancel()
+        do {
+            let unexpected = try await swiftTask.value
+            XCTFail("Expected CancellationError, got \(unexpected)")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        XCTAssertEqual(try manager.state(id: "heavy-model"), .unloaded)
+        XCTAssertEqual(try manager.memory().reservedBytes, 0)
+        XCTAssertEqual(loadCalls.current, 1)
+        XCTAssertEqual(bodyCalls.current, 0)
+
+        blockFirstLoad.set(false)
+        let ok: TaskOutcome<String> = try await scheduler.execute(
+            resourceID: "heavy-model",
+            as: FakeEngine.self
+        ) { engine, _ in
+            bodyCalls.increment()
+            return engine.label
+        }
+        XCTAssertEqual(try ok.get(), "loaded-ok")
+        XCTAssertEqual(loadCalls.current, 2)
+        XCTAssertEqual(bodyCalls.current, 1)
+    }
 }

@@ -98,6 +98,16 @@ internal object NativeBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeRegisterCancellableResource(
+        managerHandle: Long,
+        id: String,
+        residentBytes: Long,
+        initializationExtraBytes: Long,
+        workingExtraBytes: Long,
+        lifecycleAdapter: Any,
+    ): Int
+
+    @JvmStatic
     external fun nativeUnregisterResource(
         managerHandle: Long,
         id: String,

@@ -11,6 +11,7 @@ public final class NativeBridgeSmokeTest {
     private static final int AW_UNKNOWN_RESOURCE = 2;
     private static final int AW_BUSY = 3;
     private static final int AW_ALREADY_REGISTERED = 7;
+    private static final int AW_CANCELLED = 13;
     private static final int AW_PRESSURE_UNKNOWN = 0;
     private static final int AW_EVICTION_LRU = 1;
     private static final int AW_RESOURCE_UNLOADED = 0;
@@ -96,6 +97,36 @@ public final class NativeBridgeSmokeTest {
             completedStatus.set(status);
             completed.countDown();
         }
+    }
+
+    private static final class TestCancellableLifecycleAdapter {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch stopFired = new CountDownLatch(1);
+        final AtomicBoolean sawStop = new AtomicBoolean(false);
+        final AtomicInteger loads = new AtomicInteger();
+
+        public Object load(long stopTokenHandle) {
+            loads.incrementAndGet();
+            long[] cbHandle = new long[1];
+            requireStatus(NativeBridge.nativeRegisterStopCallback(
+                              stopTokenHandle, new TestStopCallback(stopFired), cbHandle),
+                          "register load stop callback");
+            try {
+                entered.countDown();
+                require(stopFired.await(5, TimeUnit.SECONDS), "load stop callback did not fire");
+                boolean[] stopRequested = new boolean[1];
+                requireStatus(NativeBridge.nativeStopRequested(stopTokenHandle, stopRequested),
+                              "check load stop requested");
+                sawStop.set(stopRequested[0]);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                NativeBridge.nativeDestroyStopCallback(cbHandle[0]);
+            }
+            return null;
+        }
+
+        public void destroy(Object resource) {}
     }
 
     private static final class TestStopCallback {
@@ -398,6 +429,43 @@ public final class NativeBridgeSmokeTest {
         long[] evicted = new long[1];
         requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], evicted), "trim idle");
         require(evicted[0] == 0, "no idle resources should remain after unload");
+
+        // Cancellable resource factory over JNI
+        TestCancellableLifecycleAdapter cancellableAdapter = new TestCancellableLifecycleAdapter();
+        requireStatus(NativeBridge.nativeRegisterCancellableResource(
+                          managerHandle[0], "slow-cancellable", 1024L * 1024, 256L * 1024,
+                          128L * 1024, cancellableAdapter),
+                      "register cancellable resource");
+        require(NativeBridge.nativeRegisterCancellableResource(
+                        managerHandle[0], "slow-cancellable", 1024L * 1024, 0, 0,
+                        cancellableAdapter)
+                        == AW_ALREADY_REGISTERED,
+                "duplicate cancellable registration must fail");
+        long[] slowTaskHandle = new long[1];
+        requireStatus(NativeBridge.nativeSchedulerSubmit(
+                          schedulerHandle[0], "slow-cancellable", AW_PRIORITY_NORMAL, taskCallback,
+                          slowTaskHandle),
+                      "submit cancellable load task");
+        require(cancellableAdapter.entered.await(5, TimeUnit.SECONDS),
+                "cancellable factory did not start");
+        boolean[] slowCancelAccepted = new boolean[1];
+        requireStatus(NativeBridge.nativeTaskCancel(slowTaskHandle[0], slowCancelAccepted),
+                      "cancel task during load");
+        require(slowCancelAccepted[0], "mid-load cancel must be accepted");
+        requireStatus(NativeBridge.nativeTaskWait(slowTaskHandle[0], -1L, taskResult),
+                      "wait mid-load cancelled task");
+        require(taskResult[0] == AW_TASK_CANCELLED, "mid-load cancelled task must report cancelled");
+        require(cancellableAdapter.sawStop.get() && cancellableAdapter.loads.get() == 1,
+                "cancellable factory must observe stop once");
+        requireStatus(NativeBridge.nativeGetResourceState(
+                          managerHandle[0], "slow-cancellable", state),
+                      "get state after cancelled load");
+        require(state[0] == AW_RESOURCE_UNLOADED,
+                "aborted cancellable load must leave resource unloaded");
+        require(AW_CANCELLED == 13, "AW_CANCELLED constant mismatch");
+        NativeBridge.nativeDestroyTask(slowTaskHandle[0]);
+        requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "slow-cancellable"),
+                      "unregister cancellable resource");
 
         requireStatus(NativeBridge.nativeSchedulerRequestStop(schedulerHandle[0]),
                       "request scheduler stop");

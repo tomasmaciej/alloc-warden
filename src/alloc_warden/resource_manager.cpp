@@ -38,7 +38,8 @@ ResourceManager::~ResourceManager() {
 }
 
 bool ResourceManager::register_resource(ResourceSpec spec) {
-    if (spec.id.empty() || !spec.factory) {
+    if (spec.id.empty() ||
+        static_cast<bool>(spec.factory) == static_cast<bool>(spec.cancellable_factory)) {
         return false;
     }
     const auto& cost = spec.memory;
@@ -78,11 +79,15 @@ bool ResourceManager::unregister_resource(const std::string& id) {
     return try_unregister(id) == UnregisterError::None;
 }
 
-ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
+ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id,
+                                                        std::stop_token stop) {
     Lock lock(*mutex_);
     constexpr std::size_t kMaxEvictionRounds = 64;
     std::size_t eviction_rounds = 0;
     for (;;) {
+        if (stop.stop_requested()) {
+            return {AcquireError::Cancelled, {}};
+        }
         // Re-lookup each iteration: evict_for() releases the lock, so another caller may
         // unregister, re-register, unload or update estimates for this ID in the meantime.
         const auto it = slots_.find(id);
@@ -155,7 +160,8 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         lock.unlock();
         std::shared_ptr<Entry> entry;
         try {
-            auto resource = slot.spec.factory();
+            auto resource = slot.spec.cancellable_factory ? slot.spec.cancellable_factory(stop)
+                                                          : slot.spec.factory();
             if (resource) {
                 entry = std::make_shared<Entry>(Entry{std::move(*resident), std::move(resource),
                                                       mutex_, admission_revision_, lru_clock_});
@@ -169,13 +175,19 @@ ResourceManager::AcquireResult ResourceManager::acquire(const std::string& id) {
         ++stats_.acquire_misses;
         if (!entry) {
             ++stats_.loads_failed;
-            return {AcquireError::LoadFailed, {}};
+            return {stop.stop_requested() ? AcquireError::Cancelled : AcquireError::LoadFailed, {}};
+        }
+        ++stats_.loads_succeeded;
+        if (stop.stop_requested()) {
+            entry->leased = false;
+            entry->last_used_seq = ++*lru_clock_;
+            slot.loaded = std::move(entry);
+            return {AcquireError::Cancelled, {}};
         }
         slot.loaded = std::move(entry);
         const bool shrunk = transient->shrink(cost.working_extra);
         assert(shrunk);
         (void)shrunk;
-        ++stats_.loads_succeeded;
         return {AcquireError::None, Lease(slot.loaded, std::move(*transient))};
     }
 }

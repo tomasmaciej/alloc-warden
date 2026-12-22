@@ -72,6 +72,10 @@ struct CachedJniMethods final {
     jmethodID resource_load = nullptr;
     jmethodID resource_destroy = nullptr;
 
+    jclass cancellable_resource_adapter_class = nullptr;
+    jmethodID cancellable_resource_load = nullptr;
+    jmethodID cancellable_resource_destroy = nullptr;
+
     jclass task_callback_class = nullptr;
     jmethodID task_execute = nullptr;
     jmethodID task_on_complete = nullptr;
@@ -143,6 +147,13 @@ void init_cached_methods(JNIEnv* env) noexcept {
                                  "()Ljava/lang/Object;", g_cached_methods.resource_load, "destroy",
                                  "(Ljava/lang/Object;)V", g_cached_methods.resource_destroy);
     }
+    if (g_cached_methods.cancellable_resource_adapter_class == nullptr) {
+        cache_optional_interface(
+            env, "io/github/tomasmaciej/allocwarden/NativeCancellableResourceAdapter",
+            g_cached_methods.cancellable_resource_adapter_class, "load", "(J)Ljava/lang/Object;",
+            g_cached_methods.cancellable_resource_load, "destroy", "(Ljava/lang/Object;)V",
+            g_cached_methods.cancellable_resource_destroy);
+    }
     if (g_cached_methods.task_callback_class == nullptr) {
         cache_optional_interface(env, "io/github/tomasmaciej/allocwarden/NativeTaskCallback",
                                  g_cached_methods.task_callback_class, "execute",
@@ -163,6 +174,9 @@ void clear_cached_methods(JNIEnv* env) noexcept {
     if (env != nullptr) {
         if (g_cached_methods.resource_adapter_class != nullptr) {
             env->DeleteGlobalRef(g_cached_methods.resource_adapter_class);
+        }
+        if (g_cached_methods.cancellable_resource_adapter_class != nullptr) {
+            env->DeleteGlobalRef(g_cached_methods.cancellable_resource_adapter_class);
         }
         if (g_cached_methods.task_callback_class != nullptr) {
             env->DeleteGlobalRef(g_cached_methods.task_callback_class);
@@ -643,6 +657,50 @@ bool resolve_resource_methods(JNIEnv* env, jobject adapter, jmethodID& out_load,
     return true;
 }
 
+bool resolve_cancellable_resource_methods(JNIEnv* env, jobject adapter, jmethodID& out_load,
+                                          jmethodID& out_destroy) noexcept {
+    {
+        std::shared_lock lock(g_cache_mutex);
+        if (g_cached_methods.cancellable_resource_adapter_class != nullptr) {
+            if (env->IsInstanceOf(adapter, g_cached_methods.cancellable_resource_adapter_class) ==
+                JNI_TRUE) {
+                out_load = g_cached_methods.cancellable_resource_load;
+                out_destroy = g_cached_methods.cancellable_resource_destroy;
+                return true;
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+    }
+
+    jclass adapter_class = env->GetObjectClass(adapter);
+    if (adapter_class == nullptr) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return false;
+    }
+
+    jmethodID load_method = env->GetMethodID(adapter_class, "load", "(J)Ljava/lang/Object;");
+    if (env->ExceptionCheck() || load_method == nullptr) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(adapter_class);
+        return false;
+    }
+
+    jmethodID destroy_method = env->GetMethodID(adapter_class, "destroy", "(Ljava/lang/Object;)V");
+    env->DeleteLocalRef(adapter_class);
+    if (env->ExceptionCheck() || destroy_method == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+
+    out_load = load_method;
+    out_destroy = destroy_method;
+    return true;
+}
+
 bool resolve_task_methods(JNIEnv* env, jobject callback, jmethodID& out_execute,
                           jmethodID& out_on_complete) noexcept {
     {
@@ -769,6 +827,70 @@ void* jni_resource_load(void* context) noexcept {
             env->DeleteGlobalRef(global_resource);
         }
         // Clean up the successfully loaded JVM resource before returning NULL (C ABI contract).
+        if (ctx->destroy_method != nullptr) {
+            env->CallVoidMethod(ctx->adapter_ref, ctx->destroy_method, local_resource);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+        env->DeleteLocalRef(local_resource);
+        delete holder;
+        return nullptr;
+    }
+
+    env->DeleteLocalRef(local_resource);
+    holder->global_ref = global_resource;
+    return holder;
+}
+
+void* jni_resource_load_ex(void* context, const aw_stop_token* stop) noexcept {
+    auto* ctx = static_cast<JniResourceContext*>(context);
+    if (ctx == nullptr || stop == nullptr || ctx->vm == nullptr || ctx->adapter_ref == nullptr ||
+        ctx->load_method == nullptr) {
+        return nullptr;
+    }
+
+    auto* holder = new (std::nothrow) JniLoadedResource{};
+    if (holder == nullptr) {
+        return nullptr;
+    }
+
+    JNIEnv* env = get_jni_env(ctx->vm);
+    if (env == nullptr) {
+        delete holder;
+        return nullptr;
+    }
+
+    ScopedLocalFrame local_frame(env, 16);
+    if (!local_frame.ok()) {
+        delete holder;
+        return nullptr;
+    }
+
+    jobject local_resource =
+        env->CallObjectMethod(ctx->adapter_ref, ctx->load_method, to_const_handle(stop));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (local_resource != nullptr) {
+            env->DeleteLocalRef(local_resource);
+        }
+        delete holder;
+        return nullptr;
+    }
+    if (local_resource == nullptr) {
+        delete holder;
+        return nullptr;
+    }
+
+    jobject global_resource = env->NewGlobalRef(local_resource);
+    const bool ref_failed = env->ExceptionCheck() == JNI_TRUE || global_resource == nullptr;
+    if (ref_failed) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        if (global_resource != nullptr) {
+            env->DeleteGlobalRef(global_resource);
+        }
         if (ctx->destroy_method != nullptr) {
             env->CallVoidMethod(ctx->adapter_ref, ctx->destroy_method, local_resource);
             if (env->ExceptionCheck()) {
@@ -1291,6 +1413,96 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
                 raw_ctx,
             };
             status = aw_manager_register(manager_wrapper->manager, &spec);
+            if (status != AW_OK) {
+                discarded = std::move(it->second);
+                manager_wrapper->state->contexts.erase(it);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        return AW_INTERNAL_ERROR;
+    }
+    return static_cast<jint>(status);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeRegisterCancellableResource(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jlong resident_bytes,
+    jlong initialization_extra_bytes, jlong working_extra_bytes, jobject lifecycle_adapter) {
+    JavaVM* vm = capture_jvm(env);
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (vm == nullptr || manager_wrapper == nullptr || manager_wrapper->manager == nullptr ||
+        manager_wrapper->state == nullptr || id == nullptr || lifecycle_adapter == nullptr ||
+        resident_bytes < 0 || initialization_extra_bytes < 0 || working_extra_bytes < 0 ||
+        std::max(initialization_extra_bytes, working_extra_bytes) >
+            std::numeric_limits<jlong>::max() - resident_bytes) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    jmethodID load_method = nullptr;
+    jmethodID destroy_method = nullptr;
+    if (!resolve_cancellable_resource_methods(env, lifecycle_adapter, load_method,
+                                              destroy_method)) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    jobject adapter_ref = env->NewGlobalRef(lifecycle_adapter);
+    if (env->ExceptionCheck() || adapter_ref == nullptr) {
+        env->ExceptionClear();
+        if (adapter_ref != nullptr) {
+            env->DeleteGlobalRef(adapter_ref);
+        }
+        return AW_OUT_OF_MEMORY;
+    }
+
+    std::unique_ptr<JniResourceContext> ctx;
+    std::string key;
+    try {
+        ctx = std::make_unique<JniResourceContext>();
+        ctx->vm = vm;
+        ctx->adapter_ref = adapter_ref;
+        ctx->load_method = load_method;
+        ctx->destroy_method = destroy_method;
+        key = id_utf.get();
+    } catch (const std::bad_alloc&) {
+        if (!ctx) {
+            env->DeleteGlobalRef(adapter_ref);
+        }
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        if (!ctx) {
+            env->DeleteGlobalRef(adapter_ref);
+        }
+        return AW_INTERNAL_ERROR;
+    }
+
+    aw_status status = AW_OK;
+    std::unique_ptr<JniResourceContext> discarded;
+    try {
+        std::lock_guard lock(manager_wrapper->state->mutex);
+        auto [it, inserted] = manager_wrapper->state->contexts.try_emplace(std::move(key), nullptr);
+        if (!inserted) {
+            discarded = std::move(ctx);
+            status = AW_ALREADY_REGISTERED;
+        } else {
+            JniResourceContext* raw_ctx = ctx.get();
+            it->second = std::move(ctx);
+            const aw_resource_spec_ex spec{
+                id_utf.get(),
+                {static_cast<std::uint64_t>(resident_bytes),
+                 static_cast<std::uint64_t>(initialization_extra_bytes),
+                 static_cast<std::uint64_t>(working_extra_bytes)},
+                jni_resource_load_ex,
+                jni_resource_destroy,
+                raw_ctx,
+            };
+            status = aw_manager_register_ex(manager_wrapper->manager, &spec);
             if (status != AW_OK) {
                 discarded = std::move(it->second);
                 manager_wrapper->state->contexts.erase(it);

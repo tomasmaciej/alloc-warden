@@ -369,7 +369,7 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
             };
             // Avoid starting expensive loading when a cancellation is already visible.
             if (!cancellation_requested()) {
-                auto acquired = state->manager->acquire(job->resource_id);
+                auto acquired = state->manager->acquire(job->resource_id, token);
                 if (!acquired) {
                     result = {TaskStatus::ResourceUnavailable, acquired.error, {}};
                 } else if (!cancellation_requested()) {

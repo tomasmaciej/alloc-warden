@@ -68,6 +68,37 @@ aw_status never(void*, void*, const aw_stop_token*) {
     CHECK(false);
     return AW_INTERNAL_ERROR;
 }
+struct LoadCancelFixture {
+    std::latch entered{1};
+    std::latch stop_fired{1};
+    std::atomic<int> loads{0};
+    std::atomic<int> destroys{0};
+    std::atomic<int> stop_callbacks{0};
+};
+
+void on_load_stop(void* context) {
+    auto& f = *static_cast<LoadCancelFixture*>(context);
+    f.stop_callbacks.fetch_add(1);
+    f.stop_fired.count_down();
+}
+
+void* cancellable_load(void* context, const aw_stop_token* stop) {
+    auto& f = *static_cast<LoadCancelFixture*>(context);
+    f.loads.fetch_add(1);
+    aw_stop_callback* cb = nullptr;
+    CHECK(aw_stop_callback_register(stop, on_load_stop, &f, &cb) == AW_OK && cb != nullptr);
+    f.entered.count_down();
+    f.stop_fired.wait();
+    uint32_t requested = 0;
+    CHECK(aw_stop_requested(stop, &requested) == AW_OK && requested == 1);
+    aw_stop_callback_destroy(cb);
+    return nullptr;
+}
+
+void cancellable_destroy(void* context, void*) {
+    static_cast<LoadCancelFixture*>(context)->destroys.fetch_add(1);
+}
+
 }  // namespace
 
 int main() {
@@ -113,4 +144,33 @@ int main() {
     CHECK(f.stop_callbacks.load() == 2);
     CHECK(f.completed_ex.load() == 3);
     CHECK(f.destroyed_ex.load() == 3);
+
+    // Verify cancellable resource load via aw_manager_register_ex interrupts mid-load.
+    {
+        LoadCancelFixture lf;
+        aw_manager* lm = nullptr;
+        CHECK(aw_manager_create(100, AW_EVICTION_MANUAL, &lm) == AW_OK);
+        const aw_resource_spec_ex lspec{
+            "slow_ex", {40, 20, 10}, cancellable_load, cancellable_destroy, &lf};
+        CHECK(aw_manager_register_ex(lm, &lspec) == AW_OK);
+        aw_scheduler* ls = nullptr;
+        CHECK(aw_scheduler_create(lm, nullptr, &ls) == AW_OK);
+        aw_task* task = nullptr;
+        CHECK(aw_scheduler_submit(ls, "slow_ex", AW_PRIORITY_NORMAL, never, nullptr, &task) ==
+              AW_OK);
+        lf.entered.wait();
+        aw_resource_state st = AW_RESOURCE_UNLOADED;
+        CHECK(aw_manager_get_state(lm, "slow_ex", &st) == AW_OK && st == AW_RESOURCE_LOADING);
+        uint32_t cancel_ok = 0;
+        CHECK(aw_task_cancel(task, &cancel_ok) == AW_OK && cancel_ok == 1);
+        aw_task_result lres{};
+        CHECK(aw_task_wait(task, 5000, &lres) == AW_OK && lres.status == AW_TASK_CANCELLED);
+        CHECK(aw_manager_get_state(lm, "slow_ex", &st) == AW_OK && st == AW_RESOURCE_UNLOADED);
+        aw_memory_snapshot lmem{};
+        CHECK(aw_manager_get_memory(lm, &lmem) == AW_OK && lmem.reserved == 0);
+        CHECK(lf.loads.load() == 1 && lf.destroys.load() == 0 && lf.stop_callbacks.load() == 1);
+        aw_task_destroy(task);
+        aw_scheduler_destroy(ls);
+        aw_manager_destroy(lm);
+    }
 }
