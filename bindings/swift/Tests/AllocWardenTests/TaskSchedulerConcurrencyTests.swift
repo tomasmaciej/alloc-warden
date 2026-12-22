@@ -725,4 +725,66 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         XCTAssertEqual(loadCalls.current, 2)
         XCTAssertEqual(bodyCalls.current, 1)
     }
+
+    func testPriorityAgingPreventsLowPriorityStarvationUnderHighSubmissions() async throws {
+        let blockerStarted = AsyncSignal()
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        defer { releaseBlocker.signal() }
+        let executionOrder = LockedArray<String>()
+
+        let manager = try AllocWarden.createManager(budgetBytes: 16 * 1024 * 1024)
+        defer { manager.close() }
+        try manager.register(
+            id: "llm",
+            estimate: try MemoryEstimate(residentBytes: 1024),
+            load: { FakeEngine("aging") },
+            destroy: { _ in }
+        )
+
+        let scheduler = try manager.createScheduler(
+            options: try SchedulerOptions(
+                maxConcurrentTasks: 1,
+                maxPendingTasks: 16,
+                agingIntervalMs: 15
+            )
+        )
+        defer { scheduler.close() }
+
+        let blocker = try scheduler.submit(resourceID: "llm", as: FakeEngine.self) { _, _ in
+            blockerStarted.signal()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+            return 0
+        }
+        defer { blocker.close() }
+        await blockerStarted.wait()
+
+        let agedLow = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self,
+            priority: .low
+        ) { _, _ in
+            executionOrder.append("low")
+            return 1
+        }
+        defer { agedLow.close() }
+
+        // Wait > 2 * agingIntervalMs so .low ages to effective .high with earlier enqueue_seq.
+        try await Task.sleep(nanoseconds: 45_000_000)
+
+        let freshHigh = try scheduler.submit(
+            resourceID: "llm",
+            as: FakeEngine.self,
+            priority: .high
+        ) { _, _ in
+            executionOrder.append("high")
+            return 2
+        }
+        defer { freshHigh.close() }
+
+        releaseBlocker.signal()
+        XCTAssertEqual(try await blocker.value().get(), 0)
+        XCTAssertEqual(try await agedLow.value().get(), 1)
+        XCTAssertEqual(try await freshHigh.value().get(), 2)
+        XCTAssertEqual(executionOrder.snapshot, ["low", "high"])
+    }
 }

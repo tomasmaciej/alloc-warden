@@ -504,32 +504,61 @@ public struct PressureResult: Sendable, Equatable, Hashable {
     }
 }
 
-/// Worker concurrency and bounded pending queue configuration for `TaskScheduler`.
+/// Worker concurrency, bounded pending queue, and optional priority aging configuration
+/// for `TaskScheduler`.
 public struct SchedulerOptions: Sendable, Equatable, Hashable {
     public let maxConcurrentTasks: UInt32
     public let maxPendingTasks: UInt32
+    public let agingIntervalMs: UInt64
 
-    public static let `default` = SchedulerOptions(uncheckedMaxConcurrent: 1, maxPending: 64)
+    public static let `default` = SchedulerOptions(
+        uncheckedMaxConcurrent: 1,
+        maxPending: 64,
+        agingIntervalMs: 0
+    )
 
-    public init(maxConcurrentTasks: UInt32 = 1, maxPendingTasks: UInt32 = 64) throws {
+    public init(
+        maxConcurrentTasks: UInt32 = 1,
+        maxPendingTasks: UInt32 = 64,
+        agingIntervalMs: UInt64 = 0
+    ) throws {
         guard maxConcurrentTasks > 0, maxPendingTasks > 0 else {
             throw AllocWardenError.invalidArgument(
                 "maxConcurrentTasks and maxPendingTasks must be positive"
             )
         }
+        guard agingIntervalMs <= UInt64(Int64.max) else {
+            throw AllocWardenError.invalidArgument(
+                "agingIntervalMs exceeds maximum representable duration"
+            )
+        }
         self.maxConcurrentTasks = maxConcurrentTasks
         self.maxPendingTasks = maxPendingTasks
+        self.agingIntervalMs = agingIntervalMs
     }
 
-    internal init(uncheckedMaxConcurrent: UInt32, maxPending: UInt32) {
+    internal init(
+        uncheckedMaxConcurrent: UInt32,
+        maxPending: UInt32,
+        agingIntervalMs: UInt64 = 0
+    ) {
         self.maxConcurrentTasks = uncheckedMaxConcurrent
         self.maxPendingTasks = maxPending
+        self.agingIntervalMs = agingIntervalMs
     }
 
     internal var cValue: aw_scheduler_options {
         var raw = aw_scheduler_options()
         raw.max_concurrent_tasks = maxConcurrentTasks
         raw.max_pending_tasks = maxPendingTasks
+        return raw
+    }
+
+    internal var cExValue: aw_scheduler_options_ex {
+        var raw = aw_scheduler_options_ex()
+        raw.max_concurrent_tasks = maxConcurrentTasks
+        raw.max_pending_tasks = maxPendingTasks
+        raw.aging_interval_ms = agingIntervalMs
         return raw
     }
 }

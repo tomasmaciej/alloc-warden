@@ -15,6 +15,7 @@
 _Static_assert(sizeof(aw_task_status) == 4, "task status ABI");
 _Static_assert(sizeof(aw_task_result) == 12, "task result ABI");
 _Static_assert(sizeof(aw_scheduler_options) == 8, "scheduler options ABI");
+_Static_assert(sizeof(aw_scheduler_options_ex) == 16, "scheduler options_ex ABI");
 _Static_assert(sizeof(aw_optional_bytes) == 16, "optional bytes ABI");
 _Static_assert(sizeof(aw_calibration_result) == 64, "calibration result ABI");
 _Static_assert(sizeof(aw_pressure_result) == 160, "pressure result ABI");
@@ -287,6 +288,14 @@ static void invalid(void) {
     aw_manager* m = make_manager(&f);
     aw_scheduler_options options = {0, 1};
     CHECK(aw_scheduler_create(m, &options, &s) == AW_INVALID_ARGUMENT && !s);
+    CHECK(aw_scheduler_create_ex(NULL, NULL, &s) == AW_INVALID_ARGUMENT && !s);
+    CHECK(aw_scheduler_create_ex(m, NULL, NULL) == AW_INVALID_ARGUMENT);
+    aw_scheduler_options_ex bad_ex = {0, 1, 10};
+    CHECK(aw_scheduler_create_ex(m, &bad_ex, &s) == AW_INVALID_ARGUMENT && !s);
+    bad_ex = (aw_scheduler_options_ex){1, 0, 10};
+    CHECK(aw_scheduler_create_ex(m, &bad_ex, &s) == AW_INVALID_ARGUMENT && !s);
+    bad_ex = (aw_scheduler_options_ex){1, 1, UINT64_MAX};
+    CHECK(aw_scheduler_create_ex(m, &bad_ex, &s) == AW_INVALID_ARGUMENT && !s);
     s = make_scheduler(m);
     aw_task* t = NULL;
     CHECK(aw_scheduler_submit(s, "model", 99, work, &f, &t) == AW_INVALID_ARGUMENT && !t);
@@ -573,6 +582,28 @@ static void pressure_controller(void) {
     aw_memory_probe_destroy(p);
 }
 
+static void scheduler_aging(void) {
+    fixture f = {0};
+    aw_manager* m = make_manager(&f);
+    aw_scheduler* s = NULL;
+    aw_scheduler_options_ex opts = {1, 8, 10};
+    CHECK(aw_scheduler_create_ex(m, &opts, &s) == AW_OK && s != NULL);
+    aw_task* t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+    aw_scheduler_destroy(s);
+
+    /* NULL options selects core defaults. */
+    s = NULL;
+    CHECK(aw_scheduler_create_ex(m, NULL, &s) == AW_OK && s != NULL);
+    t = submit(s, "model", work, &f);
+    CHECK(wait_result(t).status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+    aw_scheduler_destroy(s);
+    aw_manager_destroy(m);
+    CHECK(f.calls == 2 && f.loads == 1 && f.destroys == 1);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const char* name = argv[1];
@@ -602,6 +633,8 @@ int main(int argc, char** argv) {
         stats();
     else if (!strcmp(name, "pressure_controller"))
         pressure_controller();
+    else if (!strcmp(name, "scheduler_aging"))
+        scheduler_aging();
     else
         CHECK(0);
     return 0;

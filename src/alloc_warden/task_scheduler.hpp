@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -27,6 +28,10 @@ struct TaskResult {
 struct SchedulerOptions {
     std::size_t max_concurrent_tasks = 1;
     std::size_t max_pending_tasks = 64;
+    // Optional anti-starvation priority aging interval. When positive, a pending task's
+    // effective priority rises by one level (Low -> Normal -> High) per elapsed aging_interval.
+    // Zero disables aging and preserves strict High > Normal > Low ordering.
+    std::chrono::milliseconds aging_interval{0};
 };
 
 // Lifetime counters and live queue gauges captured atomically under the scheduler lock.
@@ -59,8 +64,9 @@ using TaskCompletionCallback = std::function<void(const TaskResult&)>;
 
 // Owns worker threads and shares ownership of the manager. Tasks for the same resource ID
 // are serialized within this scheduler. External manager calls may still cause Busy.
-// Priorities are strict (High > Normal > Low, without aging); equal priority is FIFO at
-// dispatch, not completion.
+// Priorities default to strict (High > Normal > Low); when aging_interval > 0, waiting
+// Normal/Low tasks age upward one level per elapsed interval to prevent starvation. Equal
+// effective priority is FIFO at dispatch, not completion.
 // Do not block a worker waiting for another task on this scheduler or destroy it from a callback.
 // Destruction must not race with member calls and waits for running callbacks/factories to return.
 class TaskScheduler final {

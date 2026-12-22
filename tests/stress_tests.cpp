@@ -968,6 +968,90 @@ void stress_cancellable_factory_contention() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void stress_scheduler_priority_aging_contention() {
+    constexpr int kResources = 4;
+    constexpr int kHighProducers = 3;
+    constexpr int kHighPerProducer = 160;
+    constexpr int kLowTasks = 40;
+    constexpr int kTotal = kHighProducers * kHighPerProducer + kLowTasks;
+
+    std::atomic<int> live{0};
+    std::atomic<int> low_completed{0};
+    std::atomic<int> high_completed{0};
+    auto manager = std::make_shared<ResourceManager>(1024, EvictionPolicy::LeastRecentlyUsed);
+    for (int i = 0; i < kResources; ++i) {
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager->register_resource({"ag-" + std::to_string(i), {64, 16, 16}, [&live, tag] {
+                                              return std::make_unique<TrackedResource>(live, tag);
+                                          }}));
+    }
+
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 2,
+                                      .max_pending_tasks = 1024,
+                                      .aging_interval = std::chrono::milliseconds(5)});
+
+    std::vector<TaskScheduler::TaskHandle> low_handles;
+    low_handles.reserve(kLowTasks);
+    std::vector<std::vector<TaskScheduler::TaskHandle>> high_batches(kHighProducers);
+    std::latch start_gate(kHighProducers + 1);
+
+    std::jthread low_producer([&] {
+        start_gate.arrive_and_wait();
+        for (int i = 0; i < kLowTasks; ++i) {
+            low_handles.push_back(scheduler.submit(
+                "ag-" + std::to_string(i % kResources),
+                [&](Resource&, std::stop_token) {
+                    low_completed.fetch_add(1, std::memory_order_relaxed);
+                },
+                TaskPriority::Low));
+            if ((i & 3) == 0) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::vector<std::jthread> high_producers;
+    high_producers.reserve(kHighProducers);
+    for (int p = 0; p < kHighProducers; ++p) {
+        high_batches[static_cast<std::size_t>(p)].reserve(kHighPerProducer);
+        high_producers.emplace_back([&, p] {
+            auto& out = high_batches[static_cast<std::size_t>(p)];
+            start_gate.arrive_and_wait();
+            for (int i = 0; i < kHighPerProducer; ++i) {
+                out.push_back(scheduler.submit(
+                    "ag-" + std::to_string((p + i) % kResources),
+                    [&](Resource&, std::stop_token) {
+                        high_completed.fetch_add(1, std::memory_order_relaxed);
+                    },
+                    TaskPriority::High));
+            }
+        });
+    }
+
+    low_producer.join();
+    high_producers.clear();
+
+    for (auto& h : low_handles) {
+        CHECK(h.result().get().status == TaskStatus::Completed);
+    }
+    for (auto& batch : high_batches) {
+        for (auto& h : batch) {
+            CHECK(h.result().get().status == TaskStatus::Completed);
+        }
+    }
+
+    CHECK(low_completed.load(std::memory_order_relaxed) == kLowTasks);
+    CHECK(high_completed.load(std::memory_order_relaxed) == kHighProducers * kHighPerProducer);
+    const auto ss = scheduler.stats();
+    CHECK(ss.submitted == static_cast<std::uint64_t>(kTotal));
+    CHECK(ss.completed == static_cast<std::uint64_t>(kTotal));
+    CHECK(ss.pending_current == 0 && ss.running_current == 0);
+
+    (void)manager->trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager->memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -980,6 +1064,7 @@ int main(int argc, char** argv) {
         {"stress_unregister_set_estimate_contention", stress_unregister_set_estimate_contention},
         {"stress_hysteresis_and_stats_contention", stress_hysteresis_and_stats_contention},
         {"stress_cancellable_factory_contention", stress_cancellable_factory_contention},
+        {"stress_scheduler_priority_aging_contention", stress_scheduler_priority_aging_contention},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

@@ -28,6 +28,7 @@ _aw_pressure_controller_destroy
 _aw_pressure_controller_last_pressure
 _aw_pressure_controller_refresh
 _aw_scheduler_create
+_aw_scheduler_create_ex
 _aw_scheduler_destroy
 _aw_scheduler_get_stats
 _aw_scheduler_request_stop

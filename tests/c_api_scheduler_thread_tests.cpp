@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <latch>
@@ -99,6 +100,36 @@ void cancellable_destroy(void* context, void*) {
     static_cast<LoadCancelFixture*>(context)->destroys.fetch_add(1);
 }
 
+struct AgingOrderFixture {
+    std::latch entered{1};
+    std::latch release{1};
+    std::atomic<int> first_id{0};
+    std::atomic<int> second_id{0};
+};
+
+aw_status aging_blocker(void* context, void*, const aw_stop_token*) {
+    auto& f = *static_cast<AgingOrderFixture*>(context);
+    f.entered.count_down();
+    f.release.wait();
+    return AW_OK;
+}
+
+template <int Tag>
+aw_status aging_record(void* context, void*, const aw_stop_token*) {
+    auto& f = *static_cast<AgingOrderFixture*>(context);
+    int expected = 0;
+    if (!f.first_id.compare_exchange_strong(expected, Tag)) {
+        f.second_id.store(Tag);
+    }
+    return AW_OK;
+}
+
+void* aging_load(void* context) {
+    return context;
+}
+
+void aging_destroy(void*, void*) {}
+
 }  // namespace
 
 int main() {
@@ -172,5 +203,40 @@ int main() {
         aw_task_destroy(task);
         aw_scheduler_destroy(ls);
         aw_manager_destroy(lm);
+    }
+
+    // Verify anti-starvation priority aging via aw_scheduler_create_ex.
+    {
+        AgingOrderFixture af;
+        aw_manager* am = nullptr;
+        CHECK(aw_manager_create(100, AW_EVICTION_MANUAL, &am) == AW_OK);
+        const aw_resource_spec aspec{"m", {20, 0, 0}, aging_load, aging_destroy, &af};
+        CHECK(aw_manager_register(am, &aspec) == AW_OK);
+        aw_scheduler* as = nullptr;
+        const aw_scheduler_options_ex aopts{1, 8, 15};
+        CHECK(aw_scheduler_create_ex(am, &aopts, &as) == AW_OK);
+
+        aw_task* blk = nullptr;
+        CHECK(aw_scheduler_submit(as, "m", AW_PRIORITY_NORMAL, aging_blocker, &af, &blk) == AW_OK);
+        af.entered.wait();
+
+        aw_task* low = nullptr;
+        CHECK(aw_scheduler_submit(as, "m", AW_PRIORITY_LOW, aging_record<1>, &af, &low) == AW_OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        aw_task* high = nullptr;
+        CHECK(aw_scheduler_submit(as, "m", AW_PRIORITY_HIGH, aging_record<2>, &af, &high) == AW_OK);
+
+        af.release.count_down();
+        aw_task_result res{};
+        CHECK(aw_task_wait(blk, 5000, &res) == AW_OK && res.status == AW_TASK_COMPLETED);
+        CHECK(aw_task_wait(low, 5000, &res) == AW_OK && res.status == AW_TASK_COMPLETED);
+        CHECK(aw_task_wait(high, 5000, &res) == AW_OK && res.status == AW_TASK_COMPLETED);
+        CHECK(af.first_id.load() == 1 && af.second_id.load() == 2);
+
+        aw_task_destroy(blk);
+        aw_task_destroy(low);
+        aw_task_destroy(high);
+        aw_scheduler_destroy(as);
+        aw_manager_destroy(am);
     }
 }

@@ -197,6 +197,15 @@ internal object NativeBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeCreateSchedulerEx(
+        managerHandle: Long,
+        maxConcurrentTasks: Int,
+        maxPendingTasks: Int,
+        agingIntervalMs: Long,
+        outSchedulerHandle: LongArray,
+    ): Int
+
+    @JvmStatic
     external fun nativeDestroyScheduler(schedulerHandle: Long)
 
     @JvmStatic

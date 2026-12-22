@@ -467,6 +467,18 @@ public final class NativeBridgeSmokeTest {
         requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "slow-cancellable"),
                       "unregister cancellable resource");
 
+        // Extended scheduler creation with priority aging over JNI
+        long[] agingSchedulerHandle = new long[1];
+        require(NativeBridge.nativeCreateSchedulerEx(
+                        managerHandle[0], 1, 8, -1L, agingSchedulerHandle)
+                        == AW_INVALID_ARGUMENT,
+                "negative agingIntervalMs must be rejected");
+        requireStatus(NativeBridge.nativeCreateSchedulerEx(
+                          managerHandle[0], 1, 8, 10L, agingSchedulerHandle),
+                      "create aging scheduler");
+        require(agingSchedulerHandle[0] != 0, "aging scheduler handle is null");
+        NativeBridge.nativeDestroyScheduler(agingSchedulerHandle[0]);
+
         requireStatus(NativeBridge.nativeSchedulerRequestStop(schedulerHandle[0]),
                       "request scheduler stop");
         NativeBridge.nativeDestroyScheduler(schedulerHandle[0]);

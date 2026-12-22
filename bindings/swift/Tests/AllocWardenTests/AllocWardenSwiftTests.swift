@@ -317,6 +317,9 @@ final class AllocWardenSwiftTests: XCTestCase {
         XCTAssertThrowsError(try PressureOptions(maxSampleAgeMs: 0))
         XCTAssertThrowsError(try SchedulerOptions(maxConcurrentTasks: 0, maxPendingTasks: 8))
         XCTAssertThrowsError(try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 0))
+        XCTAssertThrowsError(
+            try SchedulerOptions(maxConcurrentTasks: 1, maxPendingTasks: 8, agingIntervalMs: UInt64.max)
+        )
         XCTAssertThrowsError(try AllocWardenError.nativeStatus(.ok, operation: "test"))
 
         let stopErr = AllocWardenError.stopTokenInvalidated
