@@ -5,6 +5,10 @@ internal class AnyResourceValueBox: @unchecked Sendable {
     var valueTypeName: String {
         String(describing: type(of: self))
     }
+
+    var erasedValue: (any Sendable)? {
+        nil
+    }
 }
 
 internal final class TypedResourceValueBox<T: Sendable>: AnyResourceValueBox, @unchecked Sendable {
@@ -16,6 +20,10 @@ internal final class TypedResourceValueBox<T: Sendable>: AnyResourceValueBox, @u
 
     override var valueTypeName: String {
         String(describing: T.self)
+    }
+
+    override var erasedValue: (any Sendable)? {
+        value
     }
 }
 

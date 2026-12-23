@@ -99,6 +99,37 @@ public final class NativeBridgeSmokeTest {
         }
     }
 
+    private static final class TestMultiTaskCallback {
+        final String expectedFirst;
+        final String expectedSecond;
+        final AtomicBoolean ran = new AtomicBoolean(false);
+        final CountDownLatch completed = new CountDownLatch(1);
+        final AtomicInteger completedStatus = new AtomicInteger(-1);
+
+        TestMultiTaskCallback(String expectedFirst, String expectedSecond) {
+            this.expectedFirst = expectedFirst;
+            this.expectedSecond = expectedSecond;
+        }
+
+        public int execute(Object[] resources, long stopTokenHandle) {
+            require(resources != null && resources.length == 2,
+                    "expected 2 resources in multi-task callback");
+            require(expectedFirst.equals(resources[0]) && expectedSecond.equals(resources[1]),
+                    "multi-task resources not in caller order");
+            boolean[] stopRequested = new boolean[1];
+            requireStatus(NativeBridge.nativeStopRequested(stopTokenHandle, stopRequested),
+                          "multi-task stop requested");
+            require(!stopRequested[0], "stop should not be requested");
+            ran.set(true);
+            return AW_OK;
+        }
+
+        public void onComplete(int status, int acquireStatus, int callbackStatus) {
+            completedStatus.set(status);
+            completed.countDown();
+        }
+    }
+
     private static final class TestCancellableLifecycleAdapter {
         final CountDownLatch entered = new CountDownLatch(1);
         final CountDownLatch stopFired = new CountDownLatch(1);
@@ -466,6 +497,49 @@ public final class NativeBridgeSmokeTest {
         NativeBridge.nativeDestroyTask(slowTaskHandle[0]);
         requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "slow-cancellable"),
                       "unregister cancellable resource");
+
+        // Multi-resource task submission over JNI
+        TestLifecycleAdapter encAdapter = new TestLifecycleAdapter("encoder-payload");
+        TestLifecycleAdapter decAdapter = new TestLifecycleAdapter("decoder-payload");
+        requireStatus(NativeBridge.nativeRegisterResource(
+                          managerHandle[0], "encoder", 512L * 1024, 0, 0, encAdapter),
+                      "register encoder");
+        requireStatus(NativeBridge.nativeRegisterResource(
+                          managerHandle[0], "decoder", 512L * 1024, 0, 0, decAdapter),
+                      "register decoder");
+
+        TestMultiTaskCallback multiCb =
+            new TestMultiTaskCallback("encoder-payload", "decoder-payload");
+        long[] multiTaskHandle = new long[1];
+        require(NativeBridge.nativeSchedulerSubmitMulti(
+                        schedulerHandle[0], new String[0], AW_PRIORITY_NORMAL, multiCb,
+                        multiTaskHandle)
+                        == AW_INVALID_ARGUMENT,
+                "empty multi-resource array must be rejected");
+        require(NativeBridge.nativeSchedulerSubmitMulti(
+                        schedulerHandle[0], new String[] {"encoder", "encoder"}, AW_PRIORITY_NORMAL,
+                        multiCb, multiTaskHandle)
+                        == AW_INVALID_ARGUMENT,
+                "duplicate multi-resource IDs must be rejected");
+        requireStatus(NativeBridge.nativeSchedulerSubmitMulti(
+                          schedulerHandle[0], new String[] {"encoder", "decoder"}, AW_PRIORITY_HIGH,
+                          multiCb, multiTaskHandle),
+                      "submit multi-resource task");
+        require(multiCb.completed.await(5, TimeUnit.SECONDS), "multi onComplete did not fire");
+        require(multiCb.completedStatus.get() == AW_TASK_COMPLETED && multiCb.ran.get(),
+                "multi-resource task must complete");
+        requireStatus(NativeBridge.nativeTaskWait(multiTaskHandle[0], -1L, taskResult),
+                      "wait multi-resource task");
+        require(taskResult[0] == AW_TASK_COMPLETED, "multi-resource task wait status");
+        NativeBridge.nativeDestroyTask(multiTaskHandle[0]);
+        requireStatus(NativeBridge.nativeUnloadResource(managerHandle[0], "encoder"),
+                      "unload encoder");
+        requireStatus(NativeBridge.nativeUnloadResource(managerHandle[0], "decoder"),
+                      "unload decoder");
+        requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "encoder"),
+                      "unregister encoder");
+        requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "decoder"),
+                      "unregister decoder");
 
         // Extended scheduler creation with priority aging over JNI
         long[] agingSchedulerHandle = new long[1];

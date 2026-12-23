@@ -34,6 +34,7 @@ _aw_scheduler_get_stats
 _aw_scheduler_request_stop
 _aw_scheduler_submit
 _aw_scheduler_submit_ex
+_aw_scheduler_submit_multi_ex
 _aw_stop_callback_destroy
 _aw_stop_callback_register
 _aw_stop_requested

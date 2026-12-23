@@ -18,6 +18,12 @@ internal interface NativeTaskCallback {
     fun onComplete(status: Int, acquireStatus: Int, callbackStatus: Int)
 }
 
+internal interface NativeMultiTaskCallback {
+    fun execute(resources: Array<Any>, stopTokenHandle: Long): Int
+
+    fun onComplete(status: Int, acquireStatus: Int, callbackStatus: Int)
+}
+
 internal interface NativeStopCallback {
     fun onStop()
 }

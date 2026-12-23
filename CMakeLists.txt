@@ -286,7 +286,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     target_link_libraries(alloc_warden_c_api_integration_tests PRIVATE ${ALLOC_WARDEN_C_API_TEST_LIB})
     set_target_properties(alloc_warden_c_api_integration_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     foreach(test_name IN ITEMS scheduler errors lifetime admission probe calibration estimate invalid
-            submit_ex stop_callback unregister stats pressure_controller scheduler_aging)
+            submit_ex stop_callback unregister stats pressure_controller scheduler_aging
+            submit_multi_ex)
         add_test(NAME c_api_integration_${test_name} COMMAND alloc_warden_c_api_integration_tests ${test_name})
         set_tests_properties(c_api_integration_${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -328,7 +329,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             scheduler_invalid scheduler_cancel_race scheduler_eviction scheduler_stop_callback
             scheduler_parallel_budget scheduler_concurrent_submit
             scheduler_completion_callback scheduler_concurrent_stop scheduler_large_queue_priority
-            scheduler_stats scheduler_cancellable_factory scheduler_priority_aging)
+            scheduler_stats scheduler_cancellable_factory scheduler_priority_aging
+            scheduler_multi_resource)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -402,7 +404,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     foreach(test_name IN ITEMS stress_lru_trim_contention stress_scheduler_cancel_stop_callbacks
             stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue
             stress_unregister_set_estimate_contention stress_hysteresis_and_stats_contention
-            stress_cancellable_factory_contention stress_scheduler_priority_aging_contention)
+            stress_cancellable_factory_contention stress_scheduler_priority_aging_contention
+            stress_scheduler_multi_resource_deadlock_free)
         add_test(NAME ${test_name} COMMAND alloc_warden_stress_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 LABELS "stress")
     endforeach()

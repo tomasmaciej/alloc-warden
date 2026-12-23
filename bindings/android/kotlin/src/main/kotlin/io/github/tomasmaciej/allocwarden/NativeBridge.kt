@@ -227,6 +227,15 @@ internal object NativeBridge {
     ): Int
 
     @JvmStatic
+    external fun nativeSchedulerSubmitMulti(
+        schedulerHandle: Long,
+        ids: Array<String>,
+        priority: Int,
+        taskCallback: Any,
+        outTaskHandle: LongArray,
+    ): Int
+
+    @JvmStatic
     external fun nativeDestroyTask(taskHandle: Long)
 
     @JvmStatic

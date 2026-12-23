@@ -201,6 +201,12 @@ typedef struct aw_task_result {
  * Context is borrowed until terminal result or scheduler destruction (or context_destroy),
  * even if the task handle is destroyed earlier. */
 typedef aw_status (*aw_task_fn)(void* context, void* resource, const aw_stop_token* stop);
+/* Multi-resource task callback. `resources` points to a borrowed array of
+ * `resource_count` non-NULL native handles in the exact order of `ids` passed
+ * to aw_scheduler_submit_multi_ex. The array, handles, and `stop` are valid
+ * strictly during this callback. */
+typedef aw_status (*aw_multi_task_fn)(void* context, void* const* resources, size_t resource_count,
+                                      const aw_stop_token* stop);
 typedef void (*aw_task_complete_fn)(void* context, const aw_task_result* result);
 typedef void (*aw_context_destroy_fn)(void* context);
 typedef void (*aw_stop_callback_fn)(void* context);
@@ -246,6 +252,15 @@ AW_API aw_status aw_scheduler_submit_ex(aw_scheduler* scheduler, const char* id,
                                         aw_task_complete_fn on_complete,
                                         aw_context_destroy_fn context_destroy, void* context,
                                         aw_task** out_task);
+/* Multi-resource submission with deterministic sorted acquisition (deadlock-free).
+ * Rejects NULL/empty arrays, NULL/empty IDs, or duplicate IDs with AW_INVALID_ARGUMENT.
+ * Shares the exact on_complete and context_destroy semantics of aw_scheduler_submit_ex. */
+AW_API aw_status aw_scheduler_submit_multi_ex(aw_scheduler* scheduler, const char* const* ids,
+                                              size_t id_count, aw_task_priority priority,
+                                              aw_multi_task_fn callback,
+                                              aw_task_complete_fn on_complete,
+                                              aw_context_destroy_fn context_destroy, void* context,
+                                              aw_task** out_task);
 /* Task handles can outlive the scheduler. Destroying a task handle does not cancel it.
  * Wait/cancel on a live task may run concurrently; destruction must not race. */
 AW_API void aw_task_destroy(aw_task* task);

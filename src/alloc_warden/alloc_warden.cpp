@@ -7,6 +7,7 @@
 #include <new>
 #include <optional>
 #include <ratio>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <type_traits>
@@ -695,6 +696,73 @@ aw_status aw_scheduler_submit_ex(aw_scheduler* scheduler, const char* id, aw_tas
                     throw CallbackFailure{code};
             },
             static_cast<aw::TaskPriority>(priority), std::move(completion)));
+        *out_task = task.release();
+        return AW_OK;
+    });
+}
+
+aw_status aw_scheduler_submit_multi_ex(aw_scheduler* scheduler, const char* const* ids,
+                                       size_t id_count, aw_task_priority priority,
+                                       aw_multi_task_fn callback, aw_task_complete_fn on_complete,
+                                       aw_context_destroy_fn context_destroy, void* context,
+                                       aw_task** out_task) {
+    if (!out_task)
+        return AW_INVALID_ARGUMENT;
+    *out_task = nullptr;
+    if (!scheduler || !ids || id_count == 0 || !callback || priority < AW_PRIORITY_LOW ||
+        priority > AW_PRIORITY_HIGH) {
+        return AW_INVALID_ARGUMENT;
+    }
+    for (size_t i = 0; i < id_count; ++i) {
+        if (!valid_id(ids[i])) {
+            return AW_INVALID_ARGUMENT;
+        }
+    }
+    return boundary([&]() -> aw_status {
+        std::vector<std::string> resource_ids;
+        resource_ids.reserve(id_count);
+        for (size_t i = 0; i < id_count; ++i) {
+            resource_ids.emplace_back(ids[i]);
+        }
+        auto task = std::make_unique<aw_task>();
+        aw::TaskCompletionCallback completion;
+        if (on_complete || context_destroy) {
+            completion = [on_complete, context_destroy, context](const aw::TaskResult& result) {
+                if (on_complete) {
+                    const aw_task_result mapped = map_task_result(result);
+                    try {
+                        on_complete(context, &mapped);
+                    } catch (...) {
+                    }
+                }
+                if (context_destroy) {
+                    try {
+                        context_destroy(context);
+                    } catch (...) {
+                    }
+                }
+            };
+        }
+        static_assert(std::is_nothrow_move_constructible_v<aw::TaskScheduler::TaskHandle>);
+        try {
+            task->impl.emplace(scheduler->impl.submit(
+                std::move(resource_ids),
+                [callback, context](std::span<aw::Resource* const> resources,
+                                    std::stop_token token) {
+                    std::vector<void*> natives;
+                    natives.reserve(resources.size());
+                    for (aw::Resource* res : resources) {
+                        natives.push_back(static_cast<CallbackResource*>(res)->native_);
+                    }
+                    const aw_stop_token stop{std::move(token)};
+                    const auto code = callback(context, natives.data(), natives.size(), &stop);
+                    if (code != AW_OK)
+                        throw CallbackFailure{code};
+                },
+                static_cast<aw::TaskPriority>(priority), std::move(completion)));
+        } catch (const std::invalid_argument&) {
+            return AW_INVALID_ARGUMENT;
+        }
         *out_task = task.release();
         return AW_OK;
     });

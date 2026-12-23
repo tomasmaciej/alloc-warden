@@ -893,6 +893,149 @@ void scheduler_priority_aging() {
     }
 }
 
+void scheduler_multi_resource() {
+    struct TaggedResource final : Resource {
+        std::string name;
+        explicit TaggedResource(std::string n) : name(std::move(n)) {}
+    };
+
+    auto manager = std::make_shared<ResourceManager>(100, EvictionPolicy::LeastRecentlyUsed);
+    std::mutex order_mutex;
+    std::vector<std::string> load_order;
+    for (const auto* id : {"a", "b", "c", "d"}) {
+        std::string name = id;
+        CHECK(manager->register_resource({name, {20, 5, 5}, [name, &order_mutex, &load_order] {
+                                              {
+                                                  std::lock_guard lock(order_mutex);
+                                                  load_order.push_back(name);
+                                              }
+                                              return std::make_unique<TaggedResource>(name);
+                                          }}));
+    }
+
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 3, .max_pending_tasks = 32});
+    const MultiResourceTask multi_noop = [](std::span<Resource* const>, std::stop_token) {};
+
+    // 1. Validation rejects empty list, empty ID, duplicate IDs, null callback, invalid priority.
+    auto rejects = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        CHECK(false);
+    };
+    rejects([&] { (void)scheduler.submit(std::vector<std::string>{}, multi_noop); });
+    rejects([&] { (void)scheduler.submit(std::vector<std::string>{"a", ""}, multi_noop); });
+    rejects([&] { (void)scheduler.submit(std::vector<std::string>{"a", "b", "a"}, multi_noop); });
+    rejects([&] { (void)scheduler.submit(std::vector<std::string>{"a", "b"}, {}); });
+    rejects([&] {
+        (void)scheduler.submit(std::vector<std::string>{"a", "b"}, multi_noop,
+                               static_cast<TaskPriority>(99));
+    });
+
+    // 2. Deterministic sorted load order (a, b, c) while delivering caller order (c, a, b).
+    std::vector<std::string> delivered_order;
+    auto first = scheduler.submit(
+        std::vector<std::string>{"c", "a", "b"},
+        [&](std::span<Resource* const> resources, std::stop_token) {
+            CHECK(resources.size() == 3);
+            for (Resource* res : resources) {
+                delivered_order.push_back(static_cast<TaggedResource*>(res)->name);
+            }
+        },
+        TaskPriority::High);
+    completed(first);
+    CHECK((load_order == std::vector<std::string>{"a", "b", "c"}));
+    CHECK((delivered_order == std::vector<std::string>{"c", "a", "b"}));
+    CHECK(manager->memory().reserved == 60);
+
+    // 3. Multi-resource blocking wakes all newly unblocked workers when finishing.
+    Gate hold_ab;
+    std::latch ab_entered(1);
+    auto hold = scheduler.submit(std::vector<std::string>{"a", "b"},
+                                 [&](std::span<Resource* const>, std::stop_token token) {
+                                     ab_entered.count_down();
+                                     hold_ab.wait(token);
+                                 });
+    ab_entered.wait();
+
+    // Disjoint resource "d" proceeds immediately while {"a", "b"} is held.
+    completed(scheduler.submit("d", noop));
+
+    // Tasks on "a" and "b" both wait until hold completes, then run concurrently.
+    Gate parallel_gate;
+    std::latch both_running(2);
+    auto wait_a = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        both_running.count_down();
+        parallel_gate.wait(token);
+    });
+    auto wait_b = scheduler.submit("b", [&](Resource&, std::stop_token token) {
+        both_running.count_down();
+        parallel_gate.wait(token);
+    });
+    CHECK(wait_a.result().wait_for(0s) != std::future_status::ready);
+    CHECK(wait_b.result().wait_for(0s) != std::future_status::ready);
+
+    hold_ab.release();
+    both_running.wait();
+    parallel_gate.release();
+    completed(hold);
+    completed(wait_a);
+    completed(wait_b);
+
+    // 4. Partial acquire failure releases already-acquired leases cleanly.
+    CHECK(manager->register_resource(
+        {"huge", {150, 0, 0}, [] { return std::make_unique<Resource>(); }}));
+    std::atomic<int> failed_cb_calls{0};
+    auto partial_budget =
+        scheduler.submit(std::vector<std::string>{"a", "huge"},
+                         [&](std::span<Resource* const>, std::stop_token) { ++failed_cb_calls; });
+    const auto budget_res = result(partial_budget);
+    CHECK(budget_res.status == TaskStatus::ResourceUnavailable &&
+          budget_res.acquire_error == AcquireError::BudgetExceeded);
+    CHECK(failed_cb_calls.load() == 0 && manager->state("a") == ResourceState::Ready);
+
+    auto partial_unknown =
+        scheduler.submit(std::vector<std::string>{"a", "missing"},
+                         [&](std::span<Resource* const>, std::stop_token) { ++failed_cb_calls; });
+    const auto unknown_res = result(partial_unknown);
+    CHECK(unknown_res.status == TaskStatus::ResourceUnavailable &&
+          unknown_res.acquire_error == AcquireError::UnknownResource);
+    CHECK(failed_cb_calls.load() == 0 && manager->state("a") == ResourceState::Ready);
+
+    // 5. Mid-acquire cancellation aborts second resource load and releases first lease.
+    std::latch slow_entered(1), slow_stopped(1);
+    CHECK(manager->register_resource(
+        {.id = "z_slow",
+         .memory = {20, 5, 5},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             std::stop_callback cb(stop, [&] { slow_stopped.count_down(); });
+             slow_entered.count_down();
+             slow_stopped.wait();
+             return nullptr;
+         }}));
+    auto cancel_mid = scheduler.submit(std::vector<std::string>{"z_slow", "a"}, multi_noop);
+    slow_entered.wait();
+    CHECK(manager->state("a") == ResourceState::InUse);
+    CHECK(manager->state("z_slow") == ResourceState::Loading);
+    CHECK(cancel_mid.cancel());
+    CHECK(result(cancel_mid).status == TaskStatus::Cancelled);
+    CHECK(manager->state("a") == ResourceState::Ready);
+    CHECK(manager->state("z_slow") == ResourceState::Unloaded);
+
+    // 6. Opposite-order concurrent submissions never deadlock.
+    std::vector<TaskScheduler::TaskHandle> opposite;
+    for (int i = 0; i < 40; ++i) {
+        auto ids =
+            (i % 2 == 0) ? std::vector<std::string>{"a", "b"} : std::vector<std::string>{"b", "a"};
+        opposite.push_back(scheduler.submit(std::move(ids), multi_noop));
+    }
+    for (auto& h : opposite) {
+        completed(h);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -920,6 +1063,7 @@ int main(int argc, char** argv) {
         {"scheduler_stats", scheduler_stats},
         {"scheduler_cancellable_factory", scheduler_cancellable_factory},
         {"scheduler_priority_aging", scheduler_priority_aging},
+        {"scheduler_multi_resource", scheduler_multi_resource},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

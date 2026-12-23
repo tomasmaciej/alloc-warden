@@ -1052,6 +1052,112 @@ void stress_scheduler_priority_aging_contention() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void stress_scheduler_multi_resource_deadlock_free() {
+    constexpr std::size_t kResources = 6;
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 120;
+    constexpr int kTotal = kProducers * kPerProducer;
+
+    std::atomic<int> live{0};
+    std::atomic<bool> done{false};
+    auto manager = std::make_shared<ResourceManager>(1024, EvictionPolicy::LeastRecentlyUsed);
+    std::array<std::atomic<bool>, kResources> in_flight{};
+    for (std::size_t i = 0; i < kResources; ++i) {
+        in_flight[i].store(false, std::memory_order_relaxed);
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager->register_resource({"mr-" + std::to_string(i), {64, 16, 16}, [&live, tag] {
+                                              return std::make_unique<TrackedResource>(live, tag);
+                                          }}));
+    }
+
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4, .max_pending_tasks = 256});
+
+    std::vector<std::vector<TaskScheduler::TaskHandle>> batches(kProducers);
+    std::latch start_gate(kProducers + 1);
+    std::vector<std::jthread> producers;
+    producers.reserve(kProducers);
+
+    for (int p = 0; p < kProducers; ++p) {
+        batches[static_cast<std::size_t>(p)].reserve(kPerProducer);
+        producers.emplace_back([&, p] {
+            std::mt19937_64 rng(std::uint64_t{0x30171000u} + static_cast<std::uint64_t>(p));
+            auto& out = batches[static_cast<std::size_t>(p)];
+            start_gate.arrive_and_wait();
+            for (int i = 0; i < kPerProducer; ++i) {
+                std::array<std::size_t, kResources> perm{0, 1, 2, 3, 4, 5};
+                std::shuffle(perm.begin(), perm.end(), rng);
+                const std::size_t count = (i % 3 == 0) ? 3 : 2;
+                std::vector<std::string> ids;
+                std::vector<std::size_t> expected_indices;
+                ids.reserve(count);
+                expected_indices.reserve(count);
+                for (std::size_t k = 0; k < count; ++k) {
+                    ids.push_back("mr-" + std::to_string(perm[k]));
+                    expected_indices.push_back(perm[k]);
+                }
+                auto h = scheduler.submit(
+                    std::move(ids),
+                    [&, expected_indices](std::span<Resource* const> resources, std::stop_token) {
+                        CHECK(resources.size() == expected_indices.size());
+                        for (std::size_t k = 0; k < resources.size(); ++k) {
+                            const std::size_t r = expected_indices[k];
+                            const bool already =
+                                in_flight[r].exchange(true, std::memory_order_acq_rel);
+                            CHECK(!already);
+                            auto* typed = dynamic_cast<TrackedResource*>(resources[k]);
+                            CHECK(typed != nullptr &&
+                                  typed->tag() == static_cast<std::uint64_t>(r + 1));
+                        }
+                        if ((expected_indices[0] & 1u) == 0u) {
+                            std::this_thread::yield();
+                        }
+                        for (const std::size_t r : expected_indices) {
+                            in_flight[r].store(false, std::memory_order_release);
+                        }
+                    },
+                    static_cast<TaskPriority>(i % 3));
+                if ((i % 11) == 0) {
+                    (void)h.cancel();
+                }
+                out.push_back(std::move(h));
+            }
+        });
+    }
+
+    std::jthread trimmer([&](std::stop_token stop) {
+        start_gate.arrive_and_wait();
+        while (!stop.stop_requested() && !done.load(std::memory_order_acquire)) {
+            (void)manager->trim_idle();
+            check_snapshot_invariants(manager->memory());
+            std::this_thread::yield();
+        }
+    });
+
+    producers.clear();
+    for (auto& batch : batches) {
+        for (auto& h : batch) {
+            const auto res = h.result().get();
+            CHECK(res.status == TaskStatus::Completed || res.status == TaskStatus::Cancelled ||
+                  res.status == TaskStatus::QueueFull ||
+                  (res.status == TaskStatus::ResourceUnavailable &&
+                   res.acquire_error == AcquireError::Busy));
+        }
+    }
+    done.store(true, std::memory_order_release);
+    trimmer.request_stop();
+    trimmer.join();
+
+    const auto ss = scheduler.stats();
+    CHECK(ss.submitted == static_cast<std::uint64_t>(kTotal));
+    CHECK(ss.pending_current == 0 && ss.running_current == 0);
+    CHECK(ss.submitted == ss.completed + ss.cancelled + ss.failed + ss.resource_unavailable +
+                              ss.queue_full + ss.stopped);
+
+    (void)manager->trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager->memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1065,6 +1171,8 @@ int main(int argc, char** argv) {
         {"stress_hysteresis_and_stats_contention", stress_hysteresis_and_stats_contention},
         {"stress_cancellable_factory_contention", stress_cancellable_factory_contention},
         {"stress_scheduler_priority_aging_contention", stress_scheduler_priority_aging_contention},
+        {"stress_scheduler_multi_resource_deadlock_free",
+         stress_scheduler_multi_resource_deadlock_free},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

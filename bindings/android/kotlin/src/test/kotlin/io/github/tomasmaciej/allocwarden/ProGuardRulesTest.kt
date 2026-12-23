@@ -21,11 +21,13 @@ class ProGuardRulesTest {
             "io.github.tomasmaciej.allocwarden.NativeResourceAdapter",
             "io.github.tomasmaciej.allocwarden.NativeCancellableResourceAdapter",
             "io.github.tomasmaciej.allocwarden.NativeTaskCallback",
+            "io.github.tomasmaciej.allocwarden.NativeMultiTaskCallback",
             "io.github.tomasmaciej.allocwarden.NativeStopCallback",
             "java.lang.Object load();",
             "java.lang.Object load(long);",
             "void destroy(java.lang.Object);",
             "int execute(java.lang.Object, long);",
+            "int execute(java.lang.Object[], long);",
             "void onComplete(int, int, int);",
             "void onStop();",
         )
