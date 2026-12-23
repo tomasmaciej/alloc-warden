@@ -31,6 +31,10 @@ struct aw_lease {
     aw::ResourceManager::Lease impl;
 };
 
+struct aw_shared_lease {
+    aw::ResourceManager::SharedLease impl;
+};
+
 struct aw_scheduler {
     aw::TaskScheduler impl;
     aw_scheduler(std::shared_ptr<aw::ResourceManager> manager, aw::SchedulerOptions options)
@@ -447,6 +451,28 @@ aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out
     });
 }
 
+aw_status aw_manager_acquire_shared(aw_manager* manager, const char* id,
+                                    aw_shared_lease** out_lease) {
+    if (!out_lease) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_lease = nullptr;
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        auto lease = std::make_unique<aw_shared_lease>();
+        auto result = manager->impl->acquire_shared(id);
+        if (!result) {
+            return result.error == aw::AcquireError::None ? AW_INTERNAL_ERROR
+                                                          : acquire_status(result.error);
+        }
+        lease->impl = std::move(result.lease);
+        *out_lease = lease.release();
+        return AW_OK;
+    });
+}
+
 aw_status aw_manager_unload(aw_manager* manager, const char* id) {
     if (!manager || !valid_id(id)) {
         return AW_INVALID_ARGUMENT;
@@ -461,6 +487,61 @@ aw_status aw_manager_unload(aw_manager* manager, const char* id) {
                 return AW_BUSY;
         }
         return AW_INTERNAL_ERROR;
+    });
+}
+
+aw_status aw_manager_set_pinned(aw_manager* manager, const char* id, uint32_t pinned) {
+    if (!manager || !valid_id(id) || pinned > 1) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        return manager->impl->set_pinned(id, pinned != 0) ? AW_OK : AW_UNKNOWN_RESOURCE;
+    });
+}
+
+aw_status aw_manager_is_pinned(const aw_manager* manager, const char* id, uint32_t* out_pinned) {
+    if (!out_pinned) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_pinned = 0;
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        const auto pinned = manager->impl->is_pinned(id);
+        if (!pinned) {
+            return AW_UNKNOWN_RESOURCE;
+        }
+        *out_pinned = *pinned ? 1u : 0u;
+        return AW_OK;
+    });
+}
+
+aw_status aw_manager_set_eviction_weight(aw_manager* manager, const char* id, uint32_t weight) {
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        return manager->impl->set_eviction_weight(id, weight) ? AW_OK : AW_UNKNOWN_RESOURCE;
+    });
+}
+
+aw_status aw_manager_get_eviction_weight(const aw_manager* manager, const char* id,
+                                         uint32_t* out_weight) {
+    if (!out_weight) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_weight = 0;
+    if (!manager || !valid_id(id)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    return boundary([&]() -> aw_status {
+        const auto weight = manager->impl->eviction_weight(id);
+        if (!weight) {
+            return AW_UNKNOWN_RESOURCE;
+        }
+        *out_weight = *weight;
+        return AW_OK;
     });
 }
 
@@ -567,6 +648,26 @@ aw_status aw_lease_get(const aw_lease* lease, void** out_resource) {
 }
 
 void aw_lease_destroy(aw_lease* lease) {
+    delete lease;
+}
+
+aw_status aw_shared_lease_get(const aw_shared_lease* lease, const void** out_resource) {
+    if (!out_resource) {
+        return AW_INVALID_ARGUMENT;
+    }
+    *out_resource = nullptr;
+    if (!lease) {
+        return AW_INVALID_ARGUMENT;
+    }
+    const auto* resource = static_cast<const CallbackResource*>(lease->impl.get());
+    if (!resource) {
+        return AW_INTERNAL_ERROR;
+    }
+    *out_resource = resource->native_;
+    return AW_OK;
+}
+
+void aw_shared_lease_destroy(aw_shared_lease* lease) {
     delete lease;
 }
 

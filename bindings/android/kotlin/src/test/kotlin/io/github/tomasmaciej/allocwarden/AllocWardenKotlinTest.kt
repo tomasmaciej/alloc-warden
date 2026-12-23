@@ -797,4 +797,102 @@ class AllocWardenKotlinTest {
             )
         }
     }
+
+    @Test
+    fun sharedLeasePinningAndEvictionWeightsWorkEndToEnd() {
+        val destroys = AtomicInteger(0)
+
+        AllocWarden.createManager(100L, EvictionPolicy.LRU).use { manager ->
+            manager.register(
+                id = "pinned-base",
+                estimate = MemoryEstimate(residentBytes = 40L, workingExtraBytes = 5L),
+                load = { DummyModel("base") },
+                destroy = { destroys.incrementAndGet() },
+            )
+            manager.register(
+                id = "heavy-keep",
+                estimate = MemoryEstimate(residentBytes = 30L),
+                load = { DummyModel("heavy") },
+                destroy = { destroys.incrementAndGet() },
+            )
+            manager.register(
+                id = "light-cache",
+                estimate = MemoryEstimate(residentBytes = 30L),
+                load = { DummyModel("light") },
+                destroy = { destroys.incrementAndGet() },
+            )
+            manager.register(
+                id = "incoming",
+                estimate = MemoryEstimate(residentBytes = 30L),
+                load = { DummyModel("incoming") },
+                destroy = { destroys.incrementAndGet() },
+            )
+
+            // Default pinning and eviction weight values + validation.
+            assertFalse(manager.isPinned("pinned-base"))
+            assertEquals(1, manager.evictionWeight("pinned-base"))
+            assertFailsWith<IllegalArgumentException> {
+                manager.setEvictionWeight("pinned-base", -1)
+            }
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> { manager.isPinned("missing") }.status,
+            )
+            assertEquals(
+                AllocWardenStatus.UNKNOWN_RESOURCE,
+                assertFailsWith<AllocWardenException> { manager.evictionWeight("missing") }.status,
+            )
+
+            // Concurrent SharedResourceLease access and mutual exclusion with exclusive acquire.
+            val sh1 = manager.acquireShared<DummyModel>("pinned-base")
+            val sh2 = manager.acquireShared<DummyModel>("pinned-base")
+            assertSame(sh1.get(), sh2.get())
+            assertEquals(ResourceState.IN_USE, manager.state("pinned-base"))
+            assertEquals(50L, manager.memory().reservedBytes) // 40 resident + 2 * 5 working
+            assertEquals(
+                AllocWardenStatus.BUSY,
+                assertFailsWith<AllocWardenException> {
+                    manager.acquire<DummyModel>("pinned-base")
+                }.status,
+            )
+            sh1.close()
+            assertEquals(ResourceState.IN_USE, manager.state("pinned-base"))
+            sh2.close()
+            assertEquals(ResourceState.READY, manager.state("pinned-base"))
+            assertEquals(40L, manager.memory().reservedBytes)
+
+            // Pin "pinned-base"; give "heavy-keep" higher weight (10) than "light-cache" (0).
+            manager.setPinned("pinned-base", true)
+            assertTrue(manager.isPinned("pinned-base"))
+            manager.setEvictionWeight("heavy-keep", 10)
+            manager.setEvictionWeight("light-cache", 0)
+            assertEquals(10, manager.evictionWeight("heavy-keep"))
+            assertEquals(0, manager.evictionWeight("light-cache"))
+
+            // Load heavy-keep first (older LRU), then light-cache (newer LRU, lower weight).
+            manager.useSharedLease<DummyModel, Unit>("heavy-keep") {}
+            manager.useSharedLease<DummyModel, Unit>("light-cache") {}
+
+            // Acquiring "incoming" (30) needs 30 from 0 available: must evict "light-cache"
+            // (weight 0) despite it being newer than "heavy-keep" (weight 10) and "pinned-base".
+            manager.useLease<DummyModel, Unit>("incoming") { model ->
+                assertEquals("incoming", model.name)
+            }
+            assertEquals(ResourceState.UNLOADED, manager.state("light-cache"))
+            assertEquals(ResourceState.READY, manager.state("heavy-keep"))
+            assertEquals(ResourceState.READY, manager.state("pinned-base"))
+
+            // trimIdle() evicts unpinned idle resources ("heavy-keep", "incoming") and keeps pinned.
+            assertEquals(2L, manager.trimIdle())
+            assertEquals(ResourceState.READY, manager.state("pinned-base"))
+            assertEquals(ResourceState.UNLOADED, manager.state("heavy-keep"))
+            assertEquals(ResourceState.UNLOADED, manager.state("incoming"))
+
+            // Unpinning allows trimIdle() to evict "pinned-base".
+            manager.setPinned("pinned-base", false)
+            assertEquals(1L, manager.trimIdle())
+            assertEquals(ResourceState.UNLOADED, manager.state("pinned-base"))
+            assertEquals(4, destroys.get())
+        }
+    }
 }

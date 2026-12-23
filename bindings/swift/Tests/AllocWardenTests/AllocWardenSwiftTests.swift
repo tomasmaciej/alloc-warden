@@ -1310,4 +1310,117 @@ final class AllocWardenSwiftTests: XCTestCase {
             XCTAssertEqual((err as? AllocWardenError)?.status, .loadFailed)
         }
     }
+
+    func testSharedLeasePinningAndEvictionWeightsEndToEnd() throws {
+        let destroys = LockedCounter()
+        let manager = try AllocWarden.createManager(budgetBytes: 100, policy: .leastRecentlyUsed)
+        defer { manager.close() }
+
+        try manager.register(
+            id: "pinned-base",
+            estimate: try MemoryEstimate(residentBytes: 40, workingExtraBytes: 5),
+            load: { DummyModel("base") },
+            destroy: { _ in destroys.increment() }
+        )
+        try manager.register(
+            id: "heavy-keep",
+            estimate: try MemoryEstimate(residentBytes: 30),
+            load: { DummyModel("heavy") },
+            destroy: { _ in destroys.increment() }
+        )
+        try manager.register(
+            id: "light-cache",
+            estimate: try MemoryEstimate(residentBytes: 30),
+            load: { DummyModel("light") },
+            destroy: { _ in destroys.increment() }
+        )
+        try manager.register(
+            id: "incoming",
+            estimate: try MemoryEstimate(residentBytes: 30),
+            load: { DummyModel("incoming") },
+            destroy: { _ in destroys.increment() }
+        )
+
+        XCTAssertFalse(try manager.isPinned(id: "pinned-base"))
+        XCTAssertEqual(try manager.evictionWeight(id: "pinned-base"), 1)
+        XCTAssertThrowsError(try manager.isPinned(id: "missing")) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+        XCTAssertThrowsError(try manager.evictionWeight(id: "missing")) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .unknownResource)
+        }
+
+        // Concurrent SharedResourceLease access and mutual exclusion with exclusive acquire.
+        let sh1 = try manager.acquireShared(id: "pinned-base", as: DummyModel.self)
+        let sh2 = try manager.acquireShared(id: "pinned-base", as: DummyModel.self)
+        XCTAssertTrue(try sh1.get() === sh2.get())
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .inUse)
+        XCTAssertEqual(try manager.memory().reservedBytes, 50)
+        XCTAssertThrowsError(try manager.acquire(id: "pinned-base", as: DummyModel.self)) { err in
+            XCTAssertEqual((err as? AllocWardenError)?.status, .busy)
+        }
+        sh1.close()
+        XCTAssertThrowsError(try sh1.get()) { err in
+            if case .handleClosed = err as? AllocWardenError {} else {
+                XCTFail("Expected .handleClosed, got \(err)")
+            }
+        }
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .inUse)
+        sh2.close()
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .ready)
+        XCTAssertEqual(try manager.memory().reservedBytes, 40)
+
+        // Type mismatch on acquireShared must not leak lease.
+        XCTAssertThrowsError(try manager.acquireShared(id: "pinned-base", as: String.self)) { err in
+            if case .typeMismatch = err as? AllocWardenError {} else {
+                XCTFail("Expected .typeMismatch, got \(err)")
+            }
+        }
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .ready)
+
+        // Pin "pinned-base" and assign eviction weights (heavy-keep=10 > light-cache=0).
+        try manager.setPinned(id: "pinned-base", pinned: true)
+        XCTAssertTrue(try manager.isPinned(id: "pinned-base"))
+        try manager.setEvictionWeight(id: "heavy-keep", weight: 10)
+        try manager.setEvictionWeight(id: "light-cache", weight: 0)
+        XCTAssertEqual(try manager.evictionWeight(id: "heavy-keep"), 10)
+        XCTAssertEqual(try manager.evictionWeight(id: "light-cache"), 0)
+
+        try manager.withSharedLease(id: "heavy-keep", as: DummyModel.self) { _ in }
+        try manager.withSharedLease(id: "light-cache", as: DummyModel.self) { _ in }
+
+        // Incoming evicts lower-weight light-cache despite heavy-keep being older in LRU.
+        try manager.withLease(id: "incoming", as: DummyModel.self) { model in
+            XCTAssertEqual(model.name, "incoming")
+        }
+        XCTAssertEqual(try manager.state(id: "light-cache"), .unloaded)
+        XCTAssertEqual(try manager.state(id: "heavy-keep"), .ready)
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .ready)
+
+        // trimIdle skips pinned resource.
+        XCTAssertEqual(try manager.trimIdle(), 2)
+        XCTAssertEqual(try manager.state(id: "pinned-base"), .ready)
+        try manager.setPinned(id: "pinned-base", pinned: false)
+        XCTAssertEqual(try manager.trimIdle(), 1)
+        XCTAssertEqual(destroys.current, 4)
+
+        // SharedResourceLease can safely outlive manager.close().
+        let m2 = try AllocWarden.createManager(budgetBytes: 100)
+        let outliveDestroys = LockedCounter()
+        try m2.register(
+            id: "weights",
+            estimate: try MemoryEstimate(residentBytes: 20, workingExtraBytes: 5),
+            load: { DummyModel("shared-outlive") },
+            destroy: { _ in outliveDestroys.increment() }
+        )
+        let s1 = try m2.acquireShared(id: "weights", as: DummyModel.self)
+        let s2 = try m2.acquireShared(id: "weights", as: DummyModel.self)
+        m2.close()
+        XCTAssertEqual(outliveDestroys.current, 0)
+        XCTAssertEqual(try s1.get().name, "shared-outlive")
+        s1.close()
+        XCTAssertEqual(outliveDestroys.current, 0)
+        s2.close()
+        XCTAssertEqual(outliveDestroys.current, 1)
+    }
 }

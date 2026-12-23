@@ -301,7 +301,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
     set_target_properties(alloc_warden_c_api_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     foreach(test_name IN ITEMS c_api_version c_api_invalid c_api_lifecycle c_api_budget c_api_lru
             c_api_load_failure c_api_lease_lifetime c_api_descriptor_copy c_api_trim
-            c_api_unregister c_api_register_ex)
+            c_api_unregister c_api_register_ex c_api_shared_lease c_api_pinning_weights)
         add_test(NAME ${test_name} COMMAND alloc_warden_c_api_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -317,7 +317,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             cross_thread_lease concurrent_lifetime multi_eviction concurrent_budget
             lru_deterministic_order batch_eviction_atomic trim_idle_batch_atomic
             unregister_lifecycle unregister_transitions unregister_during_eviction set_estimate
-            set_estimate_transitions manager_stats cancellable_factory_lifecycle)
+            set_estimate_transitions manager_stats cancellable_factory_lifecycle
+            shared_lease_lifecycle pinning_and_eviction_weights)
         add_test(NAME ${test_name} COMMAND alloc_warden_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -405,7 +406,8 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             stress_pressure_admission_race stress_c_api_multithread stress_scheduler_burst_queue
             stress_unregister_set_estimate_contention stress_hysteresis_and_stats_contention
             stress_cancellable_factory_contention stress_scheduler_priority_aging_contention
-            stress_scheduler_multi_resource_deadlock_free)
+            stress_scheduler_multi_resource_deadlock_free
+            stress_shared_lease_and_pinning_contention)
         add_test(NAME ${test_name} COMMAND alloc_warden_stress_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 LABELS "stress")
     endforeach()

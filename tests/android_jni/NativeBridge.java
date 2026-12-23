@@ -68,6 +68,25 @@ public final class NativeBridge {
 
     public static native void nativeDestroyLease(long leaseHandle);
 
+    public static native int nativeAcquireSharedResource(long managerHandle, String id,
+                                                          long[] outLeaseHandle);
+
+    public static native int nativeSharedLeaseGet(long leaseHandle, Object[] outResource);
+
+    public static native void nativeDestroySharedLease(long leaseHandle);
+
+    public static native int nativeSetResourcePinned(long managerHandle, String id,
+                                                      boolean pinned);
+
+    public static native int nativeIsResourcePinned(long managerHandle, String id,
+                                                     boolean[] outPinned);
+
+    public static native int nativeSetResourceEvictionWeight(long managerHandle, String id,
+                                                              int weight);
+
+    public static native int nativeGetResourceEvictionWeight(long managerHandle, String id,
+                                                              int[] outWeight);
+
     public static native int nativeUnloadResource(long managerHandle, String id);
 
     public static native int nativeGetResourceState(long managerHandle, String id,

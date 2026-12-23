@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <stop_token>
@@ -37,6 +38,11 @@ struct ResourceSpec {
     MemoryEstimate memory;
     ResourceFactory factory = {};
     CancellableResourceFactory cancellable_factory = {};
+    // Retention weight for LRU eviction (default 1). Lower weights are evicted before higher
+    // weights; ties fall back to least-recently-used order.
+    std::uint32_t eviction_weight = 1;
+    // When true, the resource is protected from automatic LRU eviction and bulk trim_idle().
+    bool pinned = false;
 };
 
 enum class ResourceState { Unloaded, Ready, InUse, Loading, Unloading };

@@ -57,6 +57,8 @@ class ResourceManager final {
         ResourceSpec spec;
         std::shared_ptr<Entry> loaded;
         ResourceState transition = ResourceState::Unloaded;
+        std::uint32_t eviction_weight = 1;
+        bool pinned = false;
     };
 
    public:
@@ -81,9 +83,39 @@ class ResourceManager final {
         std::shared_ptr<Entry> entry_;
     };
 
+    // Shared read-only lease allowing concurrent readers on the same loaded resource while
+    // blocking exclusive acquires, unloads, evictions, and estimate mutations until all shared
+    // leases are released. May outlive the manager and move across threads.
+    class SharedLease final {
+       public:
+        SharedLease() = default;
+        SharedLease(const SharedLease&) = delete;
+        SharedLease& operator=(const SharedLease&) = delete;
+        SharedLease(SharedLease&& other) noexcept;
+        SharedLease& operator=(SharedLease&& other) noexcept;
+        ~SharedLease();
+
+        [[nodiscard]] explicit operator bool() const noexcept;
+        // Borrowed read-only pointer. Valid only while this shared lease is alive.
+        [[nodiscard]] const Resource* get() const noexcept;
+        void reset() noexcept;
+
+       private:
+        friend class ResourceManager;
+        SharedLease(std::shared_ptr<Entry> entry, MemoryGovernor::Reservation working) noexcept;
+        std::optional<MemoryGovernor::Reservation> working_;
+        std::shared_ptr<Entry> entry_;
+    };
+
     struct AcquireResult {
         AcquireError error;
         Lease lease;
+        [[nodiscard]] explicit operator bool() const noexcept;
+    };
+
+    struct SharedAcquireResult {
+        AcquireError error;
+        SharedLease lease;
         [[nodiscard]] explicit operator bool() const noexcept;
     };
 
@@ -109,6 +141,11 @@ class ResourceManager final {
     // returned. If a resource finishes loading after stop is requested, it is retained in Ready
     // state (releasing transient extra memory) and Cancelled is returned.
     [[nodiscard]] AcquireResult acquire(const std::string& id, std::stop_token stop = {});
+    // Acquires a shared read-only lease. Multiple concurrent acquire_shared() calls succeed on
+    // the same loaded resource (each reserving working_extra bytes); returns Busy if the resource
+    // is exclusively leased or currently Loading/Unloading.
+    [[nodiscard]] SharedAcquireResult acquire_shared(const std::string& id,
+                                                     std::stop_token stop = {});
     [[nodiscard]] UnloadError try_unload(const std::string& id);
     [[nodiscard]] bool unload(const std::string& id);
     [[nodiscard]] std::optional<MemoryEstimate> memory_estimate(const std::string& id) const;
@@ -124,7 +161,16 @@ class ResourceManager final {
     [[nodiscard]] EstimateUpdateError try_set_memory_estimate(const std::string& id,
                                                               MemoryEstimate estimate);
     [[nodiscard]] bool set_memory_estimate(const std::string& id, MemoryEstimate estimate);
-    // Evicts idle entries; skips leased and transitioning resources.
+    // Pins or unpins a registered resource. Pinned resources are skipped by automatic LRU
+    // eviction and trim_idle(), while explicit unload(id) still unloads idle resources.
+    // Returns false if id is not registered.
+    [[nodiscard]] bool set_pinned(const std::string& id, bool pinned);
+    [[nodiscard]] std::optional<bool> is_pinned(const std::string& id) const;
+    // Sets the retention weight for LRU eviction (default 1). Lower weights are evicted first;
+    // equal weights use least-recently-used order. Returns false if id is not registered.
+    [[nodiscard]] bool set_eviction_weight(const std::string& id, std::uint32_t weight);
+    [[nodiscard]] std::optional<std::uint32_t> eviction_weight(const std::string& id) const;
+    // Evicts idle unpinned entries; skips leased, pinned, and transitioning resources.
     std::size_t trim_idle();
     [[nodiscard]] std::optional<ResourceState> state(const std::string& id) const;
     [[nodiscard]] MemorySnapshot memory() const;

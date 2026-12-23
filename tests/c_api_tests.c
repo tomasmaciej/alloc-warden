@@ -349,6 +349,109 @@ static void test_register_ex(void) {
     aw_manager_destroy(manager);
 }
 
+static void test_shared_lease(void) {
+    fixture f = {0};
+    aw_manager* manager = manager_create(100, AW_EVICTION_MANUAL);
+    register_resource(manager, "weights", &f);
+
+    aw_shared_lease* s1 = NULL;
+    aw_shared_lease* s2 = NULL;
+    CHECK(aw_manager_acquire_shared(NULL, "weights", &s1) == AW_INVALID_ARGUMENT && !s1);
+    CHECK(aw_manager_acquire_shared(manager, "", &s1) == AW_INVALID_ARGUMENT && !s1);
+    CHECK(aw_manager_acquire_shared(manager, "weights", NULL) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_acquire_shared(manager, "missing", &s1) == AW_UNKNOWN_RESOURCE && !s1);
+
+    CHECK(aw_manager_acquire_shared(manager, "weights", &s1) == AW_OK && s1 != NULL);
+    CHECK(aw_manager_acquire_shared(manager, "weights", &s2) == AW_OK && s2 != NULL);
+    check_state(manager, "weights", AW_RESOURCE_IN_USE);
+    check_memory(manager, 100, 60); /* 40 resident + 2 * 10 working */
+
+    const void* p1 = NULL;
+    const void* p2 = NULL;
+    CHECK(aw_shared_lease_get(NULL, &p1) == AW_INVALID_ARGUMENT && !p1);
+    CHECK(aw_shared_lease_get(s1, NULL) == AW_INVALID_ARGUMENT);
+    CHECK(aw_shared_lease_get(s1, &p1) == AW_OK && p1 != NULL && *(const unsigned*)p1 == 42);
+    CHECK(aw_shared_lease_get(s2, &p2) == AW_OK && p2 == p1);
+
+    aw_lease* excl = NULL;
+    CHECK(aw_manager_acquire(manager, "weights", &excl) == AW_BUSY && !excl);
+    CHECK(aw_manager_unload(manager, "weights") == AW_BUSY);
+
+    aw_shared_lease_destroy(s1);
+    check_state(manager, "weights", AW_RESOURCE_IN_USE);
+    check_memory(manager, 100, 50);
+
+    aw_shared_lease_destroy(s2);
+    aw_shared_lease_destroy(NULL);
+    check_state(manager, "weights", AW_RESOURCE_READY);
+    check_memory(manager, 100, 40);
+
+    /* Exclusive lease blocks shared acquire. */
+    excl = acquire(manager, "weights");
+    CHECK(aw_manager_acquire_shared(manager, "weights", &s1) == AW_BUSY && !s1);
+    aw_lease_destroy(excl);
+    aw_manager_destroy(manager);
+    CHECK(f.loads == 1 && f.destroys == 1);
+}
+
+static void test_pinning_weights(void) {
+    fixture a = {0}, b = {0}, c = {0}, d = {0};
+    aw_manager* manager = manager_create(120, AW_EVICTION_LRU);
+    const aw_resource_spec sa = {"a", {40, 0, 0}, load_resource, destroy_resource, &a};
+    const aw_resource_spec sb = {"b", {40, 0, 0}, load_resource, destroy_resource, &b};
+    const aw_resource_spec sc = {"c", {40, 0, 0}, load_resource, destroy_resource, &c};
+    const aw_resource_spec sd = {"d", {40, 0, 0}, load_resource, destroy_resource, &d};
+    CHECK(aw_manager_register(manager, &sa) == AW_OK);
+    CHECK(aw_manager_register(manager, &sb) == AW_OK);
+    CHECK(aw_manager_register(manager, &sc) == AW_OK);
+    CHECK(aw_manager_register(manager, &sd) == AW_OK);
+
+    /* Invalid arguments & unknown IDs. */
+    uint32_t pinned = 99;
+    uint32_t weight = 99;
+    CHECK(aw_manager_set_pinned(NULL, "a", 1) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_pinned(manager, "", 1) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_pinned(manager, "a", 2) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_pinned(manager, "missing", 1) == AW_UNKNOWN_RESOURCE);
+    CHECK(aw_manager_is_pinned(manager, "missing", &pinned) == AW_UNKNOWN_RESOURCE && pinned == 0);
+    CHECK(aw_manager_is_pinned(manager, "a", NULL) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_eviction_weight(NULL, "a", 5) == AW_INVALID_ARGUMENT);
+    CHECK(aw_manager_set_eviction_weight(manager, "missing", 5) == AW_UNKNOWN_RESOURCE);
+    CHECK(aw_manager_get_eviction_weight(manager, "missing", &weight) == AW_UNKNOWN_RESOURCE &&
+          weight == 0);
+    CHECK(aw_manager_get_eviction_weight(manager, "a", NULL) == AW_INVALID_ARGUMENT);
+
+    CHECK(aw_manager_is_pinned(manager, "a", &pinned) == AW_OK && pinned == 0);
+    CHECK(aw_manager_get_eviction_weight(manager, "a", &weight) == AW_OK && weight == 1);
+
+    /* Pin a, give b weight 10, give c weight 0. Load a, b, c in that order. */
+    CHECK(aw_manager_set_pinned(manager, "a", 1) == AW_OK);
+    CHECK(aw_manager_is_pinned(manager, "a", &pinned) == AW_OK && pinned == 1);
+    CHECK(aw_manager_set_eviction_weight(manager, "b", 10) == AW_OK);
+    CHECK(aw_manager_get_eviction_weight(manager, "b", &weight) == AW_OK && weight == 10);
+    CHECK(aw_manager_set_eviction_weight(manager, "c", 0) == AW_OK);
+
+    aw_lease_destroy(acquire(manager, "a"));
+    aw_lease_destroy(acquire(manager, "b"));
+    aw_lease_destroy(acquire(manager, "c"));
+
+    /* Acquiring d must evict c (weight 0) over older b (weight 10) and pinned a. */
+    aw_lease_destroy(acquire(manager, "d"));
+    check_state(manager, "c", AW_RESOURCE_UNLOADED);
+    check_state(manager, "b", AW_RESOURCE_READY);
+    check_state(manager, "a", AW_RESOURCE_READY);
+
+    /* trim_idle evicts b and d while keeping pinned a. */
+    uint64_t evicted = 0;
+    CHECK(aw_manager_trim_idle(manager, &evicted) == AW_OK && evicted == 2);
+    check_state(manager, "a", AW_RESOURCE_READY);
+    CHECK(aw_manager_set_pinned(manager, "a", 0) == AW_OK);
+    CHECK(aw_manager_trim_idle(manager, &evicted) == AW_OK && evicted == 1);
+    check_state(manager, "a", AW_RESOURCE_UNLOADED);
+    aw_manager_destroy(manager);
+    CHECK(a.destroys == 1 && b.destroys == 1 && c.destroys == 1 && d.destroys == 1);
+}
+
 int main(int argc, char** argv) {
     const struct {
         const char* name;
@@ -363,7 +466,9 @@ int main(int argc, char** argv) {
                  {"c_api_descriptor_copy", test_descriptor_copy},
                  {"c_api_trim", test_trim},
                  {"c_api_unregister", test_unregister},
-                 {"c_api_register_ex", test_register_ex}};
+                 {"c_api_register_ex", test_register_ex},
+                 {"c_api_shared_lease", test_shared_lease},
+                 {"c_api_pinning_weights", test_pinning_weights}};
     CHECK(argc == 2);
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
         if (strcmp(argv[1], tests[i].name) == 0) {
