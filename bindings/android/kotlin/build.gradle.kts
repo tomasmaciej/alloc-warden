@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "io.github.tomasmaciej"
-version = "0.2.0"
+version = "0.3.0"
 
 repositories {
     mavenCentral()
@@ -48,6 +48,13 @@ val nativeLibDirProvider = providers.systemProperty("allocWarden.nativeLibDir")
             }?.absolutePath ?: file("../../../build/debug").absolutePath
         }
     )
+
+tasks.jar {
+    from(layout.projectDirectory.dir("../../..")) {
+        include("LICENSE", "NOTICE")
+        into("META-INF")
+    }
+}
 
 tasks.test {
     useJUnitPlatform()

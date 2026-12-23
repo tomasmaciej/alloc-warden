@@ -58,6 +58,13 @@ val nativeLibDirProvider = providers.systemProperty("allocWarden.nativeLibDir")
         }
     )
 
+tasks.jar {
+    from(layout.projectDirectory.dir("../../..")) {
+        include("LICENSE", "NOTICE")
+        into("META-INF")
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
     systemProperty("java.library.path", nativeLibDirProvider.get())

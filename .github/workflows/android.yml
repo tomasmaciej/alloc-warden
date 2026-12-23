@@ -62,6 +62,10 @@ jobs:
 
           jar tf bindings/android/kotlin/build/libs/alloc-warden-kotlin-*.jar \
             | grep -q '^META-INF/proguard/alloc-warden\.pro$'
+          jar tf bindings/android/kotlin/build/libs/alloc-warden-kotlin-*.jar \
+            | grep -q '^META-INF/LICENSE$'
+          jar tf bindings/android/kotlin/build/libs/alloc-warden-kotlin-*.jar \
+            | grep -q '^META-INF/NOTICE$'
 
           if jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
             | grep -q '^android/'; then
@@ -70,6 +74,10 @@ jobs:
           fi
           jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
             | grep -q 'AllocWardenComponentCallbacks\.class$'
+          jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
+            | grep -q '^META-INF/LICENSE$'
+          jar tf bindings/android/android-integration/build/libs/alloc-warden-android-integration-*.jar \
+            | grep -q '^META-INF/NOTICE$'
 
   android-ndk:
     name: Android NDK Cross-Compile (arm64-v8a & armeabi-v7a)

@@ -5,6 +5,32 @@ All notable changes to **AllocWarden** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-23
+
+Feature release adding Edge AI runtime patterns — cooperative cancellable resource loading, anti-starvation priority aging, deadlock-free multi-resource tasks, shared read-only leases, resource pinning, and eviction weights — across C++20, C11 ABI v1, Android/Kotlin, and Apple/Swift while preserving full **C ABI v1** binary compatibility (`AW_ABI_VERSION = 1`, `SOVERSION 1`).
+
+### Added
+
+- **Cancellable Resource Factories (`ResourceManager` & `TaskScheduler`):**
+  - Added `CancellableResourceFactory` (`std::function<std::unique_ptr<Resource>(std::stop_token)>`), `ResourceSpec::cancellable_factory` (with strict single-factory validation in `register_resource()`), `AcquireError::Cancelled`, and optional `std::stop_token` parameter on `ResourceManager::acquire()`.
+  - Propagated `TaskScheduler` job stop tokens into cold resource loads so both `TaskHandle::cancel()` and `request_stop()` interrupt long model initializations cleanly; completed loads on late stop are retained in `Ready` state without leaks.
+  - Added additive C11 ABI `AW_CANCELLED` (`13`), `aw_resource_load_ex_fn`, `aw_resource_spec_ex`, and `aw_manager_register_ex`, along with `registerCancellable()` in Kotlin (`NativeCancellableResourceAdapter`) and Swift with deterministic `StopToken` invalidation.
+- **Anti-Starvation Priority Aging (`TaskScheduler`):**
+  - Added `SchedulerOptions::aging_interval` (default `0ms` preserving strict `High > Normal > Low`), monotonic `enqueue_seq` tie-breaking, and overflow-safe effective priority promotion (`Low -> Normal -> High`) in `TaskScheduler::State::next()`.
+  - Added additive C11 ABI `aw_scheduler_options_ex` (16 bytes) and `aw_scheduler_create_ex`, JNI `nativeCreateSchedulerEx`, and `SchedulerOptions.agingIntervalMs` in Kotlin (`@JvmOverloads`) and Swift.
+- **Deadlock-Free Multi-Resource Tasks (`TaskScheduler`):**
+  - Added `MultiResourceTask` and `TaskScheduler::submit(std::vector<std::string>, ...)` with empty/duplicate ID validation, atomic `busy_resources` reservation with `bad_alloc` rollback, lexicographically sorted acquisition (guaranteeing deadlock freedom), caller-order resource delivery, partial-failure lease cleanup, and `notify_all()` on multi-resource release.
+  - Added additive C11 ABI `aw_multi_task_fn` and `aw_scheduler_submit_multi_ex`, JNI `nativeSchedulerSubmitMulti` (`NativeMultiTaskCallback`), and `submitMulti()`, `executeMulti()`, and type-safe `executePair()` in both Kotlin and Swift.
+- **Shared Read-Only Leases, Pinning & Eviction Weights (`ResourceManager`):**
+  - Added `ResourceManager::SharedLease` (`const Resource* get()`) and `acquire_shared(id, std::stop_token = {})` supporting concurrent readers on the same loaded resource with per-reader `working_extra` reservation and admission deduction, mutual exclusion with exclusive leases/unloads/mutations, and detached outliving semantics.
+  - Added `ResourceSpec::eviction_weight` (default `1`), `ResourceSpec::pinned` (default `false`), `set_pinned()`, `is_pinned()`, `set_eviction_weight()`, and `eviction_weight()`. Pinned resources are skipped by automatic LRU eviction and `trim_idle()` (while explicit `unload()` still unloads idle resources); eviction candidates are ordered by `(eviction_weight ASC, last_used_seq ASC)`.
+  - Added additive C11 ABI `aw_shared_lease` and 7 functions (`aw_manager_acquire_shared`, `aw_shared_lease_get`, `aw_shared_lease_destroy`, `aw_manager_set_pinned`, `aw_manager_is_pinned`, `aw_manager_set_eviction_weight`, `aw_manager_get_eviction_weight`), plus `SharedResourceLease`, `acquireShared()` / `useSharedLease()` / `withSharedLease()`, `setPinned()` / `isPinned()`, and `setEvictionWeight()` / `evictionWeight()` in Kotlin and Swift.
+- **Additive C11 Shared ABI v1 (`50 aw_*` symbols, `SOVERSION 1`) & Android JNI (`51` symbols):**
+  - Exported 10 new additive C11 symbols synchronized 1:1 across ELF (`alloc_warden_c.version`), Mach-O (`alloc_warden_c.exports`), and Windows DLL exports (`50` `aw_*` symbols total).
+  - Expanded Android JNI bridge to `51` exported symbols (`JNI_OnLoad`, `JNI_OnUnload`, and `49` `NativeBridge_*` entry points) and updated embedded/consumer ProGuard rules for `NativeCancellableResourceAdapter` and `NativeMultiTaskCallback`.
+- **Licensing & Distribution Metadata:**
+  - Added repository-root `NOTICE` file for Apache License 2.0 attribution, installed alongside `LICENSE` by CMake (`${CMAKE_INSTALL_DATADIR}/licenses/AllocWarden`) and packaged into `META-INF/` of `alloc-warden-kotlin` and `alloc-warden-android-integration` JARs.
+
 ## [0.2.0] - 2026-12-13
 
 Feature release expanding platform coverage (Windows `MemoryProbe`, Linux `cgroup v2`), dynamic resource catalog management, pressure hysteresis, and lightweight runtime telemetry across C++20, C11 ABI v1, Android/Kotlin, and Apple/Swift — while preserving full **C ABI v1** binary compatibility (`AW_ABI_VERSION = 1`, `SOVERSION 1`).
