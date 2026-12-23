@@ -567,13 +567,26 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
         {
             std::unique_lock lock(state->mutex);
             State::NextJob next;
-            state->changed.wait(lock, [&] {
+            const auto ready = [&] {
                 if (state->closing) {
                     return true;
                 }
                 next = state->next();
                 return next.found();
-            });
+            };
+            while (!ready()) {
+                // When priority aging and a multi-resource barrier are both active, a lower-
+                // priority job blocked behind a multi-resource barrier may age past it without
+                // any external event; cap the wait duration to avoid clock addition overflow.
+                if (state->options.aging_interval > std::chrono::milliseconds::zero() &&
+                    state->multi_pending_count > 0 && state->pending_count > 0) {
+                    constexpr auto kMaxWaitSlice = std::chrono::milliseconds(60000);
+                    const auto wait_slice = std::min(state->options.aging_interval, kMaxWaitSlice);
+                    (void)state->changed.wait_for(lock, wait_slice, ready);
+                } else {
+                    state->changed.wait(lock, ready);
+                }
+            }
             if (state->closing) {
                 return;
             }

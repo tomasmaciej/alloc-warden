@@ -767,8 +767,7 @@ public final class TaskScheduler: @unchecked Sendable {
         offsets.reserveCapacity(resourceIDs.count)
         for id in resourceIDs {
             offsets.append(utf8Buffer.count)
-            utf8Buffer.append(contentsOf: id.utf8.map { CChar(bitPattern: $0) })
-            utf8Buffer.append(0)
+            utf8Buffer.append(contentsOf: id.utf8CString)
         }
 
         let status: aw_status

@@ -1100,6 +1100,39 @@ void scheduler_multi_resource_anti_starvation() {
     completed(unblocked_b);
     hold_a2.release();
     completed(running_a2);
+
+    // 3. Timed aging wakes an idle worker when an older Low task on "b" ages past a blocked
+    //    High multi-resource task on {"a", "b"} while "a" remains held.
+    Gate hold_a3;
+    Gate hold_b3;
+    std::latch a3_entered(1);
+    std::latch b3_entered(1);
+    auto running_a3 = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        a3_entered.count_down();
+        hold_a3.wait(token);
+    });
+    auto running_b3 = scheduler.submit("b", [&](Resource&, std::stop_token token) {
+        b3_entered.count_down();
+        hold_b3.wait(token);
+    });
+    a3_entered.wait();
+    b3_entered.wait();
+
+    // Both workers are busy (holding "a" and "b"). Enqueue Low "b" (older seq), then High
+    // {"a", "b"} (newer seq), then release "b" while keeping "a" held.
+    auto aged_b = scheduler.submit("b", noop, TaskPriority::Low);
+    auto blocking_ab = scheduler.submit(
+        std::vector<std::string>{"a", "b"}, [](std::span<Resource* const>, std::stop_token) {},
+        TaskPriority::High);
+    hold_b3.release();
+    completed(running_b3);
+
+    // Worker 2 is now idle and initially blocked by High {"a", "b"}, but timed aging must wake it
+    // and complete aged_b while hold_a3 is still held!
+    completed(aged_b);
+    hold_a3.release();
+    completed(running_a3);
+    completed(blocking_ab);
 }
 
 }  // namespace
