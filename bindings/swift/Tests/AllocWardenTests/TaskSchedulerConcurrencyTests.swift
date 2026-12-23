@@ -782,9 +782,12 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         defer { freshHigh.close() }
 
         releaseBlocker.signal()
-        XCTAssertEqual(try await blocker.value().get(), 0)
-        XCTAssertEqual(try await agedLow.value().get(), 1)
-        XCTAssertEqual(try await freshHigh.value().get(), 2)
+        let blockerVal = try await blocker.value().get()
+        let agedLowVal = try await agedLow.value().get()
+        let freshHighVal = try await freshHigh.value().get()
+        XCTAssertEqual(blockerVal, 0)
+        XCTAssertEqual(agedLowVal, 1)
+        XCTAssertEqual(freshHighVal, 2)
         XCTAssertEqual(executionOrder.snapshot, ["low", "high"])
     }
 
