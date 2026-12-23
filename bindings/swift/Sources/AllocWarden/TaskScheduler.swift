@@ -111,9 +111,10 @@ public final class StopCallbackRegistration: @unchecked Sendable {
     }
 }
 
-/// Cooperative cancellation token valid only during the execution of a scheduled task callback.
+/// Cooperative cancellation token valid only during the execution of a scheduled task callback
+/// or a cancellable resource `load` callback.
 ///
-/// Accessing `isStopRequested` or `registerCallback(_:)` after the task callback returns throws
+/// Accessing `isStopRequested` or `registerCallback(_:)` after the callback returns throws
 /// `AllocWardenError.stopTokenInvalidated`.
 public final class StopToken: @unchecked Sendable {
     private let condition = NSCondition()

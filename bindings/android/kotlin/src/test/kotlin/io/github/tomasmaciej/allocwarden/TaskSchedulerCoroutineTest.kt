@@ -685,4 +685,58 @@ class TaskSchedulerCoroutineTest {
                 }
         }
     }
+
+    @Test
+    fun stopTokenInvalidateWaitsForConcurrentRegCloseAndReentrantClose() = runBlocking {
+        AllocWarden.createManager(16L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "llm",
+                estimate = MemoryEstimate(residentBytes = 1024L),
+                load = { FakeEngine("stop-reg-race") },
+                destroy = {},
+            )
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 1, maxPendingTasks = 8))
+                .use { scheduler ->
+                    // 1. Concurrent reg.close() racing with token.invalidate() across 40 iterations.
+                    repeat(40) {
+                        val regReady = CountDownLatch(1)
+                        val sharedReg = AtomicReference<AutoCloseable?>(null)
+                        val racer = Thread {
+                            if (regReady.await(5, TimeUnit.SECONDS)) {
+                                sharedReg.get()?.close()
+                            }
+                        }
+                        racer.start()
+                        val outcome = scheduler.execute<FakeEngine, Int>("llm") { _, stop ->
+                            val reg = stop.registerCallback {}
+                            sharedReg.set(reg)
+                            regReady.countDown()
+                            1
+                        }
+                        racer.join(5_000)
+                        val completed = assertIs<TaskOutcome.Completed<Int>>(outcome)
+                        assertEquals(1, completed.value)
+                    }
+
+                    // 2. Re-entrant reg.close() invoked from inside onStop() must not self-deadlock.
+                    val started = CountDownLatch(1)
+                    val stopDone = CountDownLatch(1)
+                    val regRef = AtomicReference<AutoCloseable?>(null)
+                    val task = scheduler.submit<FakeEngine, Int>("llm") { _, stop ->
+                        val reg = stop.registerCallback {
+                            regRef.get()?.close()
+                            stopDone.countDown()
+                        }
+                        regRef.set(reg)
+                        started.countDown()
+                        assertTrue(stopDone.await(5, TimeUnit.SECONDS))
+                        0
+                    }
+                    assertTrue(started.await(5, TimeUnit.SECONDS))
+                    assertTrue(task.cancel())
+                    assertIs<TaskOutcome.Cancelled>(task.await())
+                    task.close()
+                }
+        }
+    }
 }

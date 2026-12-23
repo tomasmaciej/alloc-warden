@@ -71,7 +71,9 @@ using TaskCompletionCallback = std::function<void(const TaskResult&)>;
 // are serialized within this scheduler. External manager calls may still cause Busy.
 // Priorities default to strict (High > Normal > Low); when aging_interval > 0, waiting
 // Normal/Low tasks age upward one level per elapsed interval to prevent starvation. Equal
-// effective priority is FIFO at dispatch, not completion.
+// effective priority is FIFO at dispatch, not completion. Higher-ranked blocked multi-resource
+// tasks reserve their resource set against lower-ranked conflicting tasks (preventing
+// multi-resource starvation) while allowing disjoint resources to execute concurrently.
 // Do not block a worker waiting for another task on this scheduler or destroy it from a callback.
 // Destruction must not race with member calls and waits for running callbacks/factories to return.
 class TaskScheduler final {

@@ -49,6 +49,9 @@ enum {
     AW_TIMEOUT = 10,
     AW_UNSUPPORTED = 11,
     AW_ESTIMATE_REJECTED = 12,
+    /* Reserved for cooperative load/acquire cancellation and callback status reporting.
+     * Direct aw_manager_acquire/acquire_shared pass a non-cancellable token; cooperative
+     * load cancellation is triggered via TaskScheduler (AW_TASK_CANCELLED). */
     AW_CANCELLED = 13
 };
 
@@ -124,7 +127,9 @@ AW_API void aw_manager_destroy(aw_manager* manager);
 AW_API aw_status aw_manager_register(aw_manager* manager, const aw_resource_spec* spec);
 /* Registers a resource with a cooperative cancellable load callback receiving a
  * borrowed aw_stop_token. Follows the same lifetime and ownership rules as
- * aw_manager_register. */
+ * aw_manager_register. Cooperative cancellation is driven by TaskScheduler tasks
+ * (aw_task_cancel / aw_scheduler_request_stop); direct aw_manager_acquire and
+ * aw_manager_acquire_shared pass a non-cancellable token. */
 AW_API aw_status aw_manager_register_ex(aw_manager* manager, const aw_resource_spec_ex* spec);
 /* Removes an unloaded resource from the manager catalog. Returns AW_UNKNOWN_RESOURCE
  * or AW_BUSY if the resource is loaded (Ready/InUse) or transitioning (Loading/Unloading).
@@ -156,7 +161,9 @@ AW_API aw_status aw_manager_set_budget(aw_manager* manager, uint64_t budget);
 AW_API aw_status aw_manager_get_estimate(const aw_manager* manager, const char* id,
                                          aw_memory_estimate* out_estimate);
 
-/* Lifetime resource manager counters captured consistently under the manager lock. */
+/* Lifetime resource manager counters captured consistently under the manager lock.
+ * Invariant: acquire_misses == loads_succeeded + loads_failed (cancelled cold loads that
+ * return NULL are counted in loads_failed to preserve this invariant). */
 typedef struct aw_manager_stats {
     uint64_t acquire_hits;
     uint64_t acquire_misses;

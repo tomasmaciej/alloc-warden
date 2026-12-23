@@ -82,7 +82,7 @@ let generatedText = try outcome.get()
 
 ### Edge AI Patterns (`v0.3.0`)
 
-* **Cancellable loading:** Register heavyweight models with `try manager.registerCancellable(id:estimate:load:destroy:)` so `Task.cancel()` interrupts loading via `StopToken`.
+* **Cancellable loading:** Register heavyweight models with `try manager.registerCancellable(id:estimate:load:destroy:)` so `TaskScheduler` / `Task.cancel()` interrupts loading via `StopToken` (direct `acquire()` / `acquireShared()` pass a non-cancellable token).
 * **Priority aging:** Configure `try SchedulerOptions(maxConcurrentTasks: 2, maxPendingTasks: 32, agingIntervalMs: 50)` to prevent `low`/`normal` starvation.
 * **Multi-resource tasks:** Use `try await scheduler.executePair(firstResourceID:secondResourceID:as:and:)` (or `executeMulti` / `submitMulti`) for atomic, deadlock-free acquisition of paired resources (e.g., base model + LoRA adapter).
 * **Shared read-only leases, pinning & eviction weights:** Use `try manager.acquireShared(id:as:)` / `withSharedLease` for concurrent read-only readers, `try manager.setPinned(id:pinned:)` to protect pinned models from LRU eviction and `trimIdle()`, and `try manager.setEvictionWeight(id:weight:)` to control eviction priority.

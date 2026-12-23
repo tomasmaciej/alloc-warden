@@ -29,7 +29,7 @@ public enum AllocWardenError: Error, LocalizedError, Sendable, Equatable, Custom
     case status(AllocWardenStatus, operation: String)
     /// An operation was attempted on a handle that has already been closed.
     case handleClosed(String)
-    /// A `StopToken` was accessed outside the dynamic extent of its task callback.
+    /// A `StopToken` was accessed outside the dynamic extent of its task or cancellable load callback.
     case stopTokenInvalidated
     /// Caller supplied an invalid argument.
     case invalidArgument(String)
@@ -63,7 +63,7 @@ public enum AllocWardenError: Error, LocalizedError, Sendable, Equatable, Custom
         case let .handleClosed(name):
             return "\(name) has been closed"
         case .stopTokenInvalidated:
-            return "StopToken is only valid during task callback execution"
+            return "StopToken is only valid during task or cancellable load callback execution"
         case let .invalidArgument(message):
             return "Invalid argument: \(message)"
         case let .typeMismatch(expected, actual):
@@ -183,7 +183,7 @@ public enum MemoryPressure: Int32, CaseIterable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Strict task dispatch priority (`high > normal > low`, FIFO within each level).
+/// Task dispatch priority (`high > normal > low`, FIFO within each level; optional priority aging via `SchedulerOptions.agingIntervalMs`).
 public enum TaskPriority: Int32, CaseIterable, Sendable, Equatable, Hashable {
     case low = 0
     case normal = 1

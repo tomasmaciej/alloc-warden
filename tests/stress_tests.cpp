@@ -1165,6 +1165,7 @@ void stress_shared_lease_and_pinning_contention() {
     constexpr int kIterations = 220;
 
     std::atomic<int> live{0};
+    std::atomic<int> sp0_loads{0};
     std::atomic<int> shared_ok{0};
     std::atomic<int> exclusive_ok{0};
     std::atomic<bool> done{false};
@@ -1179,7 +1180,13 @@ void stress_shared_lease_and_pinning_contention() {
         CHECK(manager.register_resource(
             {.id = "sp-" + std::to_string(i),
              .memory = {40, 10, 5},
-             .factory = [&live, tag] { return std::make_unique<TrackedResource>(live, tag); },
+             .factory =
+                 [&live, &sp0_loads, tag] {
+                     if (tag == 1) {
+                         sp0_loads.fetch_add(1, std::memory_order_relaxed);
+                     }
+                     return std::make_unique<TrackedResource>(live, tag);
+                 },
              .eviction_weight = static_cast<std::uint32_t>(i % 3),
              .pinned = (i == 0)}));
     }
@@ -1268,6 +1275,9 @@ void stress_shared_lease_and_pinning_contention() {
     done.store(true, std::memory_order_release);
     mutator.request_stop();
     mutator.join();
+
+    // sp-0 stayed pinned throughout and must never have been evicted once loaded.
+    CHECK(sp0_loads.load(std::memory_order_relaxed) <= 1);
 
     // Unpin all and trim.
     for (int i = 0; i < kResources; ++i) {

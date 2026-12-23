@@ -34,6 +34,8 @@ struct AdmissionSnapshot {
 enum class EvictionPolicy { Manual, LeastRecentlyUsed };
 
 // Monotonic lifetime counters captured consistently under the manager lock.
+// Invariant: acquire_misses == loads_succeeded + loads_failed (cancelled cold loads that return
+// nullptr or throw are counted in loads_failed to preserve this invariant).
 struct ResourceManagerStats {
     std::uint64_t acquire_hits = 0;
     std::uint64_t acquire_misses = 0;

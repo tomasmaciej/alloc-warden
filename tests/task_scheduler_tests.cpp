@@ -816,7 +816,7 @@ void scheduler_priority_aging() {
         std::latch entered(1);
         std::vector<int> order;
         TaskScheduler scheduler(
-            manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 16, .aging_interval = 60ms});
+            manager, {.max_concurrent_tasks = 1, .max_pending_tasks = 16, .aging_interval = 200ms});
         auto blocker = scheduler.submit("a", [&](Resource&, std::stop_token token) {
             entered.count_down();
             gate.wait(token);
@@ -825,8 +825,8 @@ void scheduler_priority_aging() {
 
         auto aged_low = scheduler.submit(
             "a", [&](Resource&, std::stop_token) { order.push_back(1); }, TaskPriority::Low);
-        // Wait > 1x interval (60ms) but < 2x interval (120ms): Low promotes to Normal only.
-        std::this_thread::sleep_for(75ms);
+        // Wait > 1x interval (200ms) with wide margin below 2x (400ms): Low promotes to Normal.
+        std::this_thread::sleep_for(230ms);
         auto fresh_normal = scheduler.submit(
             "a", [&](Resource&, std::stop_token) { order.push_back(2); }, TaskPriority::Normal);
         auto fresh_high = scheduler.submit(
@@ -1036,6 +1036,72 @@ void scheduler_multi_resource() {
     }
 }
 
+void scheduler_multi_resource_anti_starvation() {
+    auto manager = manager_with_resources();
+    TaskScheduler scheduler(
+        manager, {.max_concurrent_tasks = 2, .max_pending_tasks = 64, .aging_interval = 15ms});
+
+    // 1. Hold "a" on worker 1, queue High multi {"a", "b"}, then submit Low "b" and Low "c".
+    // Non-overtaking barrier must prevent Low "b" from stealing "b" while allowing disjoint "c".
+    Gate hold_a;
+    std::latch a_entered(1);
+    auto running_a = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        a_entered.count_down();
+        hold_a.wait(token);
+    });
+    a_entered.wait();
+
+    std::mutex order_mutex;
+    std::vector<std::string> order;
+    auto multi_ab = scheduler.submit(
+        std::vector<std::string>{"a", "b"},
+        [&](std::span<Resource* const>, std::stop_token) {
+            std::lock_guard lock(order_mutex);
+            order.emplace_back("ab");
+        },
+        TaskPriority::High);
+
+    auto lower_b = scheduler.submit(
+        "b",
+        [&](Resource&, std::stop_token) {
+            std::lock_guard lock(order_mutex);
+            order.emplace_back("b");
+        },
+        TaskPriority::Low);
+
+    // Disjoint resource "c" must still execute immediately on worker 2!
+    completed(scheduler.submit("c", noop, TaskPriority::Low));
+    CHECK(lower_b.result().wait_for(0s) != std::future_status::ready);
+
+    hold_a.release();
+    completed(running_a);
+    completed(multi_ab);
+    completed(lower_b);
+    CHECK((order == std::vector<std::string>{"ab", "b"}));
+
+    // 2. Cancelling a blocking pending multi-resource task wakes idle workers for unblocked tasks.
+    Gate hold_a2;
+    std::latch a2_entered(1);
+    auto running_a2 = scheduler.submit("a", [&](Resource&, std::stop_token token) {
+        a2_entered.count_down();
+        hold_a2.wait(token);
+    });
+    a2_entered.wait();
+
+    auto blocked_ab = scheduler.submit(
+        std::vector<std::string>{"a", "b"}, [](std::span<Resource* const>, std::stop_token) {},
+        TaskPriority::High);
+    auto unblocked_b = scheduler.submit("b", noop, TaskPriority::Low);
+    CHECK(unblocked_b.result().wait_for(0s) != std::future_status::ready);
+
+    CHECK(blocked_ab.cancel());
+    CHECK(result(blocked_ab).status == TaskStatus::Cancelled);
+    // "b" must now run immediately even while "a" is still held!
+    completed(unblocked_b);
+    hold_a2.release();
+    completed(running_a2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1064,6 +1130,7 @@ int main(int argc, char** argv) {
         {"scheduler_cancellable_factory", scheduler_cancellable_factory},
         {"scheduler_priority_aging", scheduler_priority_aging},
         {"scheduler_multi_resource", scheduler_multi_resource},
+        {"scheduler_multi_resource_anti_starvation", scheduler_multi_resource_anti_starvation},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
