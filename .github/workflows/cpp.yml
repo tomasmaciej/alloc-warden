@@ -109,7 +109,7 @@ jobs:
             -DALLOC_WARDEN_INSTALL=ON -DALLOC_WARDEN_BUILD_JNI_TESTS=OFF
           cmake --build build/shared
           ctest --test-dir build/shared --output-on-failure
-      - name: Verify strict ELF dynamic exports (43 aw_* symbols, 0 leaked)
+      - name: Verify strict ELF dynamic exports (50 aw_* symbols, 0 leaked)
         run: |
           lib="build/shared/liballoc_warden_c.so"
           leaked="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 !~ /^aw_/')"
@@ -120,7 +120,7 @@ jobs:
           fi
           count="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^aw_/' | wc -l)"
           echo "Exported aw_* symbols: $count"
-          test "$count" -eq 43
+          test "$count" -eq 50
       - name: Verify install, SONAME, pkg-config, and find_package consumer
         run: |
           prefix="/tmp/aw-install"

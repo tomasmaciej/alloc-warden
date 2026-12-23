@@ -30,6 +30,7 @@ AW_API uint32_t aw_abi_version(void);
 
 typedef struct aw_manager aw_manager;
 typedef struct aw_lease aw_lease;
+typedef struct aw_shared_lease aw_shared_lease;
 typedef struct aw_stop_token aw_stop_token;
 
 /* Fixed-width types, not compiler-dependent C enum layouts. */
@@ -131,7 +132,22 @@ AW_API aw_status aw_manager_register_ex(aw_manager* manager, const aw_resource_s
  * and the same ID may be registered again. */
 AW_API aw_status aw_manager_unregister(aw_manager* manager, const char* id);
 AW_API aw_status aw_manager_acquire(aw_manager* manager, const char* id, aw_lease** out_lease);
+/* Acquires a shared read-only lease. Multiple concurrent callers may hold shared leases
+ * for the same loaded resource; returns AW_BUSY if exclusively leased or transitioning. */
+AW_API aw_status aw_manager_acquire_shared(aw_manager* manager, const char* id,
+                                           aw_shared_lease** out_lease);
 AW_API aw_status aw_manager_unload(aw_manager* manager, const char* id);
+/* Pins or unpins a resource (pinned must be 0 or 1). Pinned resources are skipped by
+ * automatic LRU eviction and aw_manager_trim_idle(). */
+AW_API aw_status aw_manager_set_pinned(aw_manager* manager, const char* id, uint32_t pinned);
+AW_API aw_status aw_manager_is_pinned(const aw_manager* manager, const char* id,
+                                      uint32_t* out_pinned);
+/* Sets or queries LRU eviction retention weight (default 1). Lower weights are evicted first;
+ * ties fall back to least-recently-used order. */
+AW_API aw_status aw_manager_set_eviction_weight(aw_manager* manager, const char* id,
+                                                uint32_t weight);
+AW_API aw_status aw_manager_get_eviction_weight(const aw_manager* manager, const char* id,
+                                                uint32_t* out_weight);
 AW_API aw_status aw_manager_trim_idle(aw_manager* manager, uint64_t* out_count);
 AW_API aw_status aw_manager_get_state(const aw_manager* manager, const char* id,
                                       aw_resource_state* out_state);
@@ -160,6 +176,10 @@ AW_API aw_status aw_manager_get_stats(const aw_manager* manager, aw_manager_stat
  * Do not free it or use it after releasing the lease. */
 AW_API aw_status aw_lease_get(const aw_lease* lease, void** out_resource);
 AW_API void aw_lease_destroy(aw_lease* lease);
+/* Borrowed read-only handle valid until aw_shared_lease_destroy. Multiple shared leases
+ * may exist concurrently for the same resource and may outlive the manager. */
+AW_API aw_status aw_shared_lease_get(const aw_shared_lease* lease, const void** out_resource);
+AW_API void aw_shared_lease_destroy(aw_shared_lease* lease);
 
 /* Scheduler retains the manager, even after its original handle is destroyed.
  * Destruction stops admission, cancels pending work and joins active callbacks.

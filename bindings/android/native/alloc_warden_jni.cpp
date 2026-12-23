@@ -408,6 +408,15 @@ struct JniLeaseHandle final {
     }
 };
 
+struct JniSharedLeaseHandle final {
+    aw_shared_lease* lease = nullptr;
+    std::shared_ptr<JniManagerState> manager_state;
+
+    ~JniSharedLeaseHandle() {
+        aw_shared_lease_destroy(lease);
+    }
+};
+
 struct JniTaskContext final {
     JavaVM* vm = nullptr;
     jobject callback_ref = nullptr;
@@ -1780,6 +1789,184 @@ JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativ
 JNIEXPORT void JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeDestroyLease(
     JNIEnv*, jclass, jlong lease_handle) {
     delete from_handle<JniLeaseHandle>(lease_handle);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeAcquireSharedResource(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jlongArray out_lease_handle) {
+    if (!has_capacity(env, out_lease_handle, kHandleArraySize)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_values<kHandleArraySize>(env, out_lease_handle)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr || id == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    aw_shared_lease* lease = nullptr;
+    const auto status = aw_manager_acquire_shared(manager_wrapper->manager, id_utf.get(), &lease);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    JniSharedLeaseHandle* wrapper = nullptr;
+    try {
+        wrapper = new JniSharedLeaseHandle{lease, manager_wrapper->state};
+    } catch (const std::bad_alloc&) {
+        aw_shared_lease_destroy(lease);
+        return AW_OUT_OF_MEMORY;
+    } catch (...) {
+        aw_shared_lease_destroy(lease);
+        return AW_INTERNAL_ERROR;
+    }
+
+    const jlong handle = to_handle(wrapper);
+    if (!write_values(env, out_lease_handle, std::array<jlong, 1>{handle})) {
+        delete wrapper;
+        return AW_INTERNAL_ERROR;
+    }
+    return AW_OK;
+}
+
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSharedLeaseGet(
+    JNIEnv* env, jclass, jlong lease_handle, jobjectArray out_resource) {
+    if (!has_capacity(env, out_resource, 1)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    env->SetObjectArrayElement(out_resource, 0, nullptr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return AW_INVALID_ARGUMENT;
+    }
+
+    auto* lease_wrapper = from_handle<JniSharedLeaseHandle>(lease_handle);
+    if (lease_wrapper == nullptr || lease_wrapper->lease == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    const void* raw_resource = nullptr;
+    const auto status = aw_shared_lease_get(lease_wrapper->lease, &raw_resource);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+
+    const auto* holder = static_cast<const JniLoadedResource*>(raw_resource);
+    if (holder == nullptr || holder->global_ref == nullptr) {
+        return AW_INTERNAL_ERROR;
+    }
+
+    env->SetObjectArrayElement(out_resource, 0, holder->global_ref);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return AW_INVALID_ARGUMENT;
+    }
+    return AW_OK;
+}
+
+JNIEXPORT void JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeDestroySharedLease(
+    JNIEnv*, jclass, jlong lease_handle) {
+    delete from_handle<JniSharedLeaseHandle>(lease_handle);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSetResourcePinned(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jboolean pinned) {
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr || id == nullptr ||
+        (pinned != JNI_FALSE && pinned != JNI_TRUE)) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+    const std::uint32_t flag = pinned == JNI_TRUE ? 1u : 0u;
+    return static_cast<jint>(aw_manager_set_pinned(manager_wrapper->manager, id_utf.get(), flag));
+}
+
+JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeIsResourcePinned(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jbooleanArray out_pinned) {
+    if (!has_capacity(env, out_pinned, 1)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_bool_values<1>(env, out_pinned)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr || id == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    std::uint32_t pinned = 0;
+    const auto status = aw_manager_is_pinned(manager_wrapper->manager, id_utf.get(), &pinned);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+    const jboolean value = pinned != 0 ? JNI_TRUE : JNI_FALSE;
+    return write_bool_values(env, out_pinned, std::array<jboolean, 1>{value}) ? AW_OK
+                                                                              : AW_INTERNAL_ERROR;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSetResourceEvictionWeight(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jint weight) {
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr || id == nullptr ||
+        weight < 0) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+    return static_cast<jint>(aw_manager_set_eviction_weight(manager_wrapper->manager, id_utf.get(),
+                                                            static_cast<std::uint32_t>(weight)));
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeGetResourceEvictionWeight(
+    JNIEnv* env, jclass, jlong manager_handle, jstring id, jintArray out_weight) {
+    if (!has_capacity(env, out_weight, 1)) {
+        return AW_INVALID_ARGUMENT;
+    }
+    if (!clear_int_values<1>(env, out_weight)) {
+        return AW_INTERNAL_ERROR;
+    }
+    auto* manager_wrapper = from_handle<JniManagerHandle>(manager_handle);
+    if (manager_wrapper == nullptr || manager_wrapper->manager == nullptr || id == nullptr) {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    ScopedUtfChars id_utf(env, id);
+    if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
+        return AW_INVALID_ARGUMENT;
+    }
+
+    std::uint32_t weight = 0;
+    const auto status =
+        aw_manager_get_eviction_weight(manager_wrapper->manager, id_utf.get(), &weight);
+    if (status != AW_OK) {
+        return static_cast<jint>(status);
+    }
+    if (weight > static_cast<std::uint32_t>(std::numeric_limits<jint>::max())) {
+        return AW_INTERNAL_ERROR;
+    }
+    return write_int_values(env, out_weight, std::array<jint, 1>{static_cast<jint>(weight)})
+               ? AW_OK
+               : AW_INTERNAL_ERROR;
 }
 
 JNIEXPORT jint JNICALL Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeUnloadResource(

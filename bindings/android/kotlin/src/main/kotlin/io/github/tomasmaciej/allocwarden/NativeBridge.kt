@@ -130,6 +130,50 @@ internal object NativeBridge {
     external fun nativeDestroyLease(leaseHandle: Long)
 
     @JvmStatic
+    external fun nativeAcquireSharedResource(
+        managerHandle: Long,
+        id: String,
+        outLeaseHandle: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeSharedLeaseGet(
+        leaseHandle: Long,
+        outResource: Array<Any?>,
+    ): Int
+
+    @JvmStatic
+    external fun nativeDestroySharedLease(leaseHandle: Long)
+
+    @JvmStatic
+    external fun nativeSetResourcePinned(
+        managerHandle: Long,
+        id: String,
+        pinned: Boolean,
+    ): Int
+
+    @JvmStatic
+    external fun nativeIsResourcePinned(
+        managerHandle: Long,
+        id: String,
+        outPinned: BooleanArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeSetResourceEvictionWeight(
+        managerHandle: Long,
+        id: String,
+        weight: Int,
+    ): Int
+
+    @JvmStatic
+    external fun nativeGetResourceEvictionWeight(
+        managerHandle: Long,
+        id: String,
+        outWeight: IntArray,
+    ): Int
+
+    @JvmStatic
     external fun nativeUnloadResource(
         managerHandle: Long,
         id: String,

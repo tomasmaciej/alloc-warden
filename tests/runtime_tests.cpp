@@ -949,6 +949,164 @@ void cancellable_factory_lifecycle() {
     CHECK(final_stats.acquire_hits == 1);
 }
 
+void shared_lease_lifecycle() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+    CHECK(manager.register_resource(fake("weights", {40, 20, 10}, live, loads)));
+
+    // Cold load via acquire_shared, followed by concurrent second and third shared leases.
+    auto s1 = manager.acquire_shared("weights");
+    CHECK(s1 && s1.lease.get() != nullptr && loads == 1 && live == 1);
+    CHECK(manager.state("weights") == ResourceState::InUse);
+    CHECK(manager.memory().reserved == 50);
+
+    auto s2 = manager.acquire_shared("weights");
+    CHECK(s2 && s2.lease.get() == s1.lease.get() && loads == 1);
+    CHECK(manager.memory().reserved == 60);
+
+    // Exclusive acquire, unload, unregister, trim_idle, and estimate updates are blocked.
+    CHECK(manager.acquire("weights").error == AcquireError::Busy);
+    CHECK(manager.try_unload("weights") == UnloadError::Busy);
+    CHECK(manager.try_unregister("weights") == UnregisterError::Busy);
+    CHECK(manager.try_set_memory_estimate("weights", {20, 0, 0}) == EstimateUpdateError::Busy);
+    CHECK(manager.trim_idle() == 0);
+
+    // Admission update accounts for all active shared leases (2 * working_extra = 20).
+    const auto adm = manager.update_admission_limit(manager.admission().revision, 100);
+    CHECK(adm && adm->remaining == 80);
+    CHECK(manager.update_admission_limit(manager.admission().revision, std::nullopt));
+
+    // Releasing one shared lease keeps resource InUse and drops working_extra by 10.
+    s1.lease.reset();
+    CHECK(manager.state("weights") == ResourceState::InUse);
+    CHECK(manager.memory().reserved == 50);
+    CHECK(manager.acquire("weights").error == AcquireError::Busy);
+
+    // Releasing the last shared lease transitions to Ready and enables exclusive acquire.
+    s2.lease.reset();
+    CHECK(manager.state("weights") == ResourceState::Ready);
+    CHECK(manager.memory().reserved == 40);
+
+    // Exclusive lease blocks acquire_shared().
+    {
+        auto excl = manager.acquire("weights");
+        CHECK(excl && manager.state("weights") == ResourceState::InUse);
+        CHECK(manager.acquire_shared("weights").error == AcquireError::Busy);
+    }
+    CHECK(manager.state("weights") == ResourceState::Ready);
+    CHECK(manager.unload("weights") && live == 0);
+
+    // Pre-cancelled stop_token returns Cancelled without loading.
+    std::stop_source stopped;
+    stopped.request_stop();
+    auto cancelled = manager.acquire_shared("weights", stopped.get_token());
+    CHECK(!cancelled && cancelled.error == AcquireError::Cancelled && loads == 1);
+
+    // Multiple SharedLeases can safely outlive manager destruction concurrently.
+    int outlive_live = 0, outlive_loads = 0;
+    ResourceManager::SharedLease kept1;
+    ResourceManager::SharedLease kept2;
+    {
+        ResourceManager temp(100);
+        CHECK(temp.register_resource(fake("w", {30, 0, 5}, outlive_live, outlive_loads)));
+        auto a = temp.acquire_shared("w");
+        auto b = temp.acquire_shared("w");
+        CHECK(a && b && outlive_live == 1);
+        kept1 = std::move(a.lease);
+        kept2 = std::move(b.lease);
+    }
+    CHECK(outlive_live == 1);
+    std::latch release_gate(2);
+    std::jthread t1([&] {
+        release_gate.arrive_and_wait();
+        kept1.reset();
+    });
+    std::jthread t2([&] {
+        release_gate.arrive_and_wait();
+        kept2.reset();
+    });
+    t1.join();
+    t2.join();
+    CHECK(outlive_live == 0 && outlive_loads == 1);
+}
+
+void pinning_and_eviction_weights() {
+    int live = 0, loads = 0;
+    ResourceManager manager(100, EvictionPolicy::LeastRecentlyUsed);
+
+    CHECK(!manager.set_pinned("missing", true));
+    CHECK(!manager.is_pinned("missing").has_value());
+    CHECK(!manager.set_eviction_weight("missing", 5));
+    CHECK(!manager.eviction_weight("missing").has_value());
+
+    // Register with explicit ResourceSpec weight and pinned defaults/overrides.
+    CHECK(manager.register_resource({.id = "pinned_base",
+                                     .memory = {40, 0, 0},
+                                     .factory =
+                                         [&] {
+                                             ++loads;
+                                             return std::make_unique<FakeResource>(live);
+                                         },
+                                     .eviction_weight = 1,
+                                     .pinned = true}));
+    CHECK(manager.register_resource(fake("heavy_old", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("light_new", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("incoming", {30, 0, 0}, live, loads)));
+    CHECK(manager.register_resource(fake("too_big", {70, 0, 0}, live, loads)));
+
+    CHECK(manager.is_pinned("pinned_base") == true);
+    CHECK(manager.is_pinned("heavy_old") == false);
+    CHECK(manager.eviction_weight("heavy_old") == 1);
+
+    CHECK(manager.set_eviction_weight("heavy_old", 10));
+    CHECK(manager.set_eviction_weight("light_new", 0));
+    CHECK(manager.eviction_weight("heavy_old") == 10);
+    CHECK(manager.eviction_weight("light_new") == 0);
+
+    // Load pinned_base (oldest), heavy_old (middle, weight 10), light_new (newest, weight 0).
+    CHECK(manager.acquire("pinned_base"));
+    CHECK(manager.acquire("heavy_old"));
+    CHECK(manager.acquire("light_new"));
+    CHECK(manager.memory().reserved == 100);
+
+    // "too_big" needs 70, but only 60 is unpinned -> BudgetExceeded without evicting anything!
+    CHECK(manager.acquire("too_big").error == AcquireError::BudgetExceeded);
+    CHECK(manager.state("pinned_base") == ResourceState::Ready);
+    CHECK(manager.state("heavy_old") == ResourceState::Ready);
+    CHECK(manager.state("light_new") == ResourceState::Ready);
+
+    // "incoming" needs 30 -> must evict "light_new" (weight 0) despite being newer than
+    // "heavy_old" (weight 10) and "pinned_base" (pinned).
+    CHECK(manager.acquire("incoming"));
+    CHECK(manager.state("light_new") == ResourceState::Unloaded);
+    CHECK(manager.state("heavy_old") == ResourceState::Ready);
+    CHECK(manager.state("pinned_base") == ResourceState::Ready);
+
+    // Equal weights fall back to deterministic LRU: lower heavy_old weight to 1 (same as
+    // incoming), then acquire light_new -> evicts older heavy_old, keeping newer incoming.
+    CHECK(manager.set_eviction_weight("heavy_old", 1));
+    CHECK(manager.acquire("light_new"));
+    CHECK(manager.state("heavy_old") == ResourceState::Unloaded);
+    CHECK(manager.state("incoming") == ResourceState::Ready);
+    CHECK(manager.state("pinned_base") == ResourceState::Ready);
+
+    // trim_idle() evicts unpinned idle resources and preserves pinned_base.
+    CHECK(manager.trim_idle() == 2);
+    CHECK(manager.state("pinned_base") == ResourceState::Ready);
+    CHECK(manager.memory().reserved == 40);
+
+    // Explicit unload() still unloads an idle pinned resource while preserving pinned metadata.
+    CHECK(manager.unload("pinned_base"));
+    CHECK(manager.state("pinned_base") == ResourceState::Unloaded);
+    CHECK(manager.is_pinned("pinned_base") == true);
+
+    // Reload, unpin, and verify trim_idle() now reclaims it.
+    CHECK(manager.acquire("pinned_base"));
+    CHECK(manager.set_pinned("pinned_base", false));
+    CHECK(manager.trim_idle() == 1);
+    CHECK(live == 0 && manager.memory().reserved == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -981,7 +1139,9 @@ int main(int argc, char** argv) {
         {"set_estimate", set_estimate},
         {"set_estimate_transitions", set_estimate_transitions},
         {"manager_stats", manager_stats},
-        {"cancellable_factory_lifecycle", cancellable_factory_lifecycle}};
+        {"cancellable_factory_lifecycle", cancellable_factory_lifecycle},
+        {"shared_lease_lifecycle", shared_lease_lifecycle},
+        {"pinning_and_eviction_weights", pinning_and_eviction_weights}};
     try {
         if (argc != 2 || !tests.contains(argv[1])) {
             return 2;

@@ -35,6 +35,41 @@ class ResourceLease<T : Any> internal constructor(
     }
 }
 
+class SharedResourceLease<T : Any> internal constructor(
+    private val handle: NativeHandle,
+    private val resourceType: Class<T>,
+) : AutoCloseable {
+    @Volatile
+    private var cachedResource: T? = null
+
+    val isClosed: Boolean
+        get() = handle.isClosed
+
+    fun get(): T =
+        handle.use { leaseHandle ->
+            cachedResource?.let { return@use it }
+            val out = arrayOfNulls<Any>(1)
+            val status = NativeBridge.nativeSharedLeaseGet(leaseHandle, out)
+            checkStatus(status, "sharedLeaseGet")
+            val raw = out[0] ?: throw AllocWardenException(
+                AllocWardenStatus.INTERNAL_ERROR,
+                "SharedLease returned null resource",
+            )
+            val typed = resourceType.cast(raw)
+            cachedResource = typed
+            typed
+        }
+
+    override fun close() {
+        cachedResource = null
+        try {
+            handle.close()
+        } finally {
+            cachedResource = null
+        }
+    }
+}
+
 private class ResourceLifecycleAdapter<T : Any>(
     private val loadFn: () -> T,
     private val destroyFn: (T) -> Unit,
@@ -147,6 +182,69 @@ class ResourceManager internal constructor(
 
     inline fun <reified T : Any, R> useLease(id: String, block: (T) -> R): R =
         acquire<T>(id).use { lease -> block(lease.get()) }
+
+    fun <T : Any> acquireShared(id: String, type: Class<T>): SharedResourceLease<T> {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val out = LongArray(1)
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeAcquireSharedResource(managerHandle, id, out)
+        }
+        checkStatus(status, "acquireSharedResource('$id')")
+        val leaseHandle = NativeHandle(out[0], "SharedResourceLease('$id')") { raw ->
+            NativeBridge.nativeDestroySharedLease(raw)
+        }
+        val lease = SharedResourceLease(leaseHandle, type)
+        try {
+            lease.get()
+        } catch (t: Throwable) {
+            lease.close()
+            throw t
+        }
+        return lease
+    }
+
+    inline fun <reified T : Any> acquireShared(id: String): SharedResourceLease<T> =
+        acquireShared(id, T::class.java)
+
+    inline fun <reified T : Any, R> useSharedLease(id: String, block: (T) -> R): R =
+        acquireShared<T>(id).use { lease -> block(lease.get()) }
+
+    fun setPinned(id: String, pinned: Boolean) {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeSetResourcePinned(managerHandle, id, pinned)
+        }
+        checkStatus(status, "setResourcePinned('$id')")
+    }
+
+    fun isPinned(id: String): Boolean {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val out = BooleanArray(1)
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeIsResourcePinned(managerHandle, id, out)
+        }
+        checkStatus(status, "isResourcePinned('$id')")
+        return out[0]
+    }
+
+    fun setEvictionWeight(id: String, weight: Int) {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        require(weight >= 0) { "Eviction weight must be non-negative" }
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeSetResourceEvictionWeight(managerHandle, id, weight)
+        }
+        checkStatus(status, "setResourceEvictionWeight('$id')")
+    }
+
+    fun evictionWeight(id: String): Int {
+        require(id.isNotEmpty()) { "Resource id must not be empty" }
+        val out = IntArray(1)
+        val status = handle.use { managerHandle ->
+            NativeBridge.nativeGetResourceEvictionWeight(managerHandle, id, out)
+        }
+        checkStatus(status, "getResourceEvictionWeight('$id')")
+        return out[0]
+    }
 
     fun unload(id: String) {
         require(id.isNotEmpty()) { "Resource id must not be empty" }

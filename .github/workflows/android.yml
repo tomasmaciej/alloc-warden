@@ -49,7 +49,7 @@ jobs:
           fi
           count="$(nm -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/' | wc -l)"
           echo "Exported JNI symbols: $count"
-          test "$count" -eq 44
+          test "$count" -eq 51
       - name: Run Kotlin & android-integration tests and verify JAR packaging
         env:
           ALLOC_WARDEN_NATIVE_LIB_DIR: ${{ github.workspace }}/build/android-host
@@ -110,7 +110,7 @@ jobs:
             fi
             count="$("$TOOLCHAIN_BIN/llvm-nm" -D --defined-only "$lib" | awk '$2 != "A" && $3 ~ /^(JNI_On(Load|Unload)|Java_io_github_tomasmaciej_allocwarden_NativeBridge_)/' | wc -l)"
             echo "${abi} exported JNI symbols: ${count}"
-            test "$count" -eq 44
+            test "$count" -eq 51
           done
 
           # Verify 16 KB ELF LOAD segment alignment on arm64-v8a (Android 15+ requirement).

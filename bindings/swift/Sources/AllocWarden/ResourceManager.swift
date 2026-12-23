@@ -227,12 +227,68 @@ public final class ResourceLease<T: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Shared read-only lease allowing concurrent readers on the same loaded resource.
+///
+/// Multiple `SharedResourceLease` handles may coexist for the same resource and may outlive
+/// `ResourceManager.close()`. Call `close()` deterministically when finished; `deinit` also
+/// closes the lease and releases the cached Swift value before `aw_shared_lease_destroy` runs.
+public final class SharedResourceLease<T: Sendable>: @unchecked Sendable {
+    private let handle: NativeHandle
+    private let cache: LeaseCacheBox<T>
+
+    internal init(handle: NativeHandle, cache: LeaseCacheBox<T>) {
+        self.handle = handle
+        self.cache = cache
+    }
+
+    public var isClosed: Bool {
+        handle.isClosed
+    }
+
+    /// Returns the shared resource value, or throws `.handleClosed` if already closed.
+    public func get() throws -> T {
+        try handle.use { leasePtr in
+            if let existing = cache.get() {
+                return existing
+            }
+            let value: T = try extractSharedLeasedResource(leasePtr)
+            cache.set(value)
+            return value
+        }
+    }
+
+    public func close() {
+        handle.close()
+    }
+
+    deinit {
+        close()
+    }
+}
+
 private func extractLeasedResource<T: Sendable>(_ leasePtr: OpaquePointer) throws -> T {
     var rawPtr: UnsafeMutableRawPointer?
     let status = aw_lease_get(leasePtr, &rawPtr)
     try checkStatus(status, operation: "leaseGet")
     guard let ptr = rawPtr else {
         throw AllocWardenError.status(.internalError, operation: "leaseGet")
+    }
+    let erased = Unmanaged<AnyResourceValueBox>.fromOpaque(ptr).takeUnretainedValue()
+    guard let typed = erased as? TypedResourceValueBox<T> else {
+        throw AllocWardenError.typeMismatch(
+            expected: String(describing: T.self),
+            actual: erased.valueTypeName
+        )
+    }
+    return typed.value
+}
+
+private func extractSharedLeasedResource<T: Sendable>(_ leasePtr: OpaquePointer) throws -> T {
+    var rawPtr: UnsafeRawPointer?
+    let status = aw_shared_lease_get(leasePtr, &rawPtr)
+    try checkStatus(status, operation: "sharedLeaseGet")
+    guard let ptr = rawPtr else {
+        throw AllocWardenError.status(.internalError, operation: "sharedLeaseGet")
     }
     let erased = Unmanaged<AnyResourceValueBox>.fromOpaque(ptr).takeUnretainedValue()
     guard let typed = erased as? TypedResourceValueBox<T> else {
@@ -420,6 +476,106 @@ public final class ResourceManager: @unchecked Sendable {
         let lease = try acquire(id: id, as: type)
         defer { lease.close() }
         return try body(try lease.get())
+    }
+
+    /// Acquires a shared read-only `SharedResourceLease`, loading the resource on demand if needed.
+    public func acquireShared<T: Sendable>(
+        id: String,
+        as type: T.Type = T.self
+    ) throws -> SharedResourceLease<T> {
+        try validateResourceID(id)
+        var rawLease: OpaquePointer?
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_acquire_shared(managerPtr, cId, &rawLease)
+            }
+        }
+        try checkStatus(status, operation: "acquireShared('\(id)')")
+        guard let leasePtr = rawLease else {
+            throw AllocWardenError.status(.internalError, operation: "acquireShared('\(id)')")
+        }
+
+        let sharedRetention = retention
+        let initialValue: T
+        do {
+            initialValue = try extractSharedLeasedResource(leasePtr)
+        } catch {
+            aw_shared_lease_destroy(leasePtr)
+            withExtendedLifetime(sharedRetention) {}
+            throw error
+        }
+
+        let cacheBox = LeaseCacheBox<T>(initialValue)
+        let leaseHandle = NativeHandle(
+            rawHandle: leasePtr,
+            name: "SharedResourceLease('\(id)')"
+        ) { raw in
+            cacheBox.clear()
+            aw_shared_lease_destroy(raw)
+            withExtendedLifetime(sharedRetention) {}
+        }
+        return SharedResourceLease<T>(handle: leaseHandle, cache: cacheBox)
+    }
+
+    /// Acquires a shared lease, executes `body`, and deterministically closes the lease afterwards.
+    public func withSharedLease<T: Sendable, R>(
+        id: String,
+        as type: T.Type = T.self,
+        _ body: (T) throws -> R
+    ) throws -> R {
+        let lease = try acquireShared(id: id, as: type)
+        defer { lease.close() }
+        return try body(try lease.get())
+    }
+
+    /// Pins or unpins a registered resource, protecting it from automatic LRU eviction and
+    /// `trimIdle()`.
+    public func setPinned(id: String, pinned: Bool) throws {
+        try validateResourceID(id)
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_set_pinned(managerPtr, cId, pinned ? 1 : 0)
+            }
+        }
+        try checkStatus(status, operation: "setPinned('\(id)')")
+    }
+
+    /// Returns whether a registered resource is currently pinned.
+    public func isPinned(id: String) throws -> Bool {
+        try validateResourceID(id)
+        var pinned: UInt32 = 0
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_is_pinned(managerPtr, cId, &pinned)
+            }
+        }
+        try checkStatus(status, operation: "isPinned('\(id)')")
+        return pinned != 0
+    }
+
+    /// Sets the LRU eviction retention weight for a registered resource (default `1`).
+    /// Lower weights are evicted before higher weights; equal weights use LRU order.
+    public func setEvictionWeight(id: String, weight: UInt32) throws {
+        try validateResourceID(id)
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_set_eviction_weight(managerPtr, cId, weight)
+            }
+        }
+        try checkStatus(status, operation: "setEvictionWeight('\(id)')")
+    }
+
+    /// Returns the LRU eviction retention weight for a registered resource.
+    public func evictionWeight(id: String) throws -> UInt32 {
+        try validateResourceID(id)
+        var weight: UInt32 = 0
+        let status: aw_status = try handle.use { managerPtr in
+            id.withCString { cId in
+                aw_manager_get_eviction_weight(managerPtr, cId, &weight)
+            }
+        }
+        try checkStatus(status, operation: "evictionWeight('\(id)')")
+        return weight
     }
 
     /// Unloads an idle (`ready`) resource and releases its resident memory reservation.

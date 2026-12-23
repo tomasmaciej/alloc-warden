@@ -913,7 +913,7 @@ void scheduler_multi_resource() {
                                           }}));
     }
 
-    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 3, .max_pending_tasks = 32});
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 3, .max_pending_tasks = 64});
     const MultiResourceTask multi_noop = [](std::span<Resource* const>, std::stop_token) {};
 
     // 1. Validation rejects empty list, empty ID, duplicate IDs, null callback, invalid priority.

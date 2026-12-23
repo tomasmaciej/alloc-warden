@@ -1158,6 +1158,130 @@ void stress_scheduler_multi_resource_deadlock_free() {
     CHECK(manager->memory().reserved == 0);
 }
 
+void stress_shared_lease_and_pinning_contention() {
+    constexpr int kResources = 6;
+    constexpr int kReaders = 6;
+    constexpr int kWriters = 2;
+    constexpr int kIterations = 220;
+
+    std::atomic<int> live{0};
+    std::atomic<int> shared_ok{0};
+    std::atomic<int> exclusive_ok{0};
+    std::atomic<bool> done{false};
+
+    ResourceManager manager(360, EvictionPolicy::LeastRecentlyUsed);
+    std::array<std::atomic<int>, kResources> active_readers{};
+    std::array<std::atomic<bool>, kResources> active_writer{};
+    for (int i = 0; i < kResources; ++i) {
+        active_readers[static_cast<std::size_t>(i)].store(0, std::memory_order_relaxed);
+        active_writer[static_cast<std::size_t>(i)].store(false, std::memory_order_relaxed);
+        const auto tag = static_cast<std::uint64_t>(i + 1);
+        CHECK(manager.register_resource(
+            {.id = "sp-" + std::to_string(i),
+             .memory = {40, 10, 5},
+             .factory = [&live, tag] { return std::make_unique<TrackedResource>(live, tag); },
+             .eviction_weight = static_cast<std::uint32_t>(i % 3),
+             .pinned = (i == 0)}));
+    }
+
+    std::latch start_gate(kReaders + kWriters + 1);
+    std::vector<std::jthread> readers;
+    readers.reserve(kReaders);
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&, r] {
+            std::mt19937_64 rng(std::uint64_t{0x5A4ED000u} + static_cast<std::uint64_t>(r));
+            std::uniform_int_distribution<int> pick(0, kResources - 1);
+            start_gate.arrive_and_wait();
+            for (int iter = 0; iter < kIterations; ++iter) {
+                const int idx = pick(rng);
+                auto res = manager.acquire_shared("sp-" + std::to_string(idx));
+                if (res) {
+                    const auto u = static_cast<std::size_t>(idx);
+                    CHECK(!active_writer[u].load(std::memory_order_acquire));
+                    active_readers[u].fetch_add(1, std::memory_order_acq_rel);
+                    const auto* typed = dynamic_cast<const TrackedResource*>(res.lease.get());
+                    CHECK(typed != nullptr && typed->tag() == static_cast<std::uint64_t>(idx + 1));
+                    shared_ok.fetch_add(1, std::memory_order_relaxed);
+                    if ((iter & 7) == 0) {
+                        std::this_thread::yield();
+                    }
+                    CHECK(!active_writer[u].load(std::memory_order_acquire));
+                    active_readers[u].fetch_sub(1, std::memory_order_acq_rel);
+                    res.lease.reset();
+                } else {
+                    CHECK(res.error == AcquireError::Busy ||
+                          res.error == AcquireError::BudgetExceeded);
+                }
+                check_snapshot_invariants(manager.memory());
+            }
+        });
+    }
+
+    std::vector<std::jthread> writers;
+    writers.reserve(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&, w] {
+            std::mt19937_64 rng(std::uint64_t{0xE4C10000u} + static_cast<std::uint64_t>(w));
+            std::uniform_int_distribution<int> pick(0, kResources - 1);
+            start_gate.arrive_and_wait();
+            for (int iter = 0; iter < kIterations / 2; ++iter) {
+                const int idx = pick(rng);
+                auto res = manager.acquire("sp-" + std::to_string(idx));
+                if (res) {
+                    const auto u = static_cast<std::size_t>(idx);
+                    const bool prev_w = active_writer[u].exchange(true, std::memory_order_acq_rel);
+                    CHECK(!prev_w);
+                    CHECK(active_readers[u].load(std::memory_order_acquire) == 0);
+                    exclusive_ok.fetch_add(1, std::memory_order_relaxed);
+                    if ((iter & 3) == 0) {
+                        std::this_thread::yield();
+                    }
+                    CHECK(active_readers[u].load(std::memory_order_acquire) == 0);
+                    active_writer[u].store(false, std::memory_order_release);
+                    res.lease.reset();
+                } else {
+                    CHECK(res.error == AcquireError::Busy ||
+                          res.error == AcquireError::BudgetExceeded);
+                }
+                check_snapshot_invariants(manager.memory());
+            }
+        });
+    }
+
+    std::jthread mutator([&](std::stop_token stop) {
+        start_gate.arrive_and_wait();
+        int step = 0;
+        while (!stop.stop_requested() && !done.load(std::memory_order_acquire)) {
+            const std::string id = "sp-" + std::to_string(1 + (step % (kResources - 1)));
+            (void)manager.set_pinned(id, (step & 1) == 0);
+            (void)manager.set_eviction_weight(id, static_cast<std::uint32_t>(step % 5));
+            (void)manager.trim_idle();
+            // sp-0 stays pinned throughout and must never be evicted once loaded.
+            check_snapshot_invariants(manager.memory());
+            ++step;
+            std::this_thread::yield();
+        }
+    });
+
+    readers.clear();
+    writers.clear();
+    done.store(true, std::memory_order_release);
+    mutator.request_stop();
+    mutator.join();
+
+    // Unpin all and trim.
+    for (int i = 0; i < kResources; ++i) {
+        CHECK(manager.set_pinned("sp-" + std::to_string(i), false));
+    }
+    (void)manager.trim_idle();
+    CHECK(live.load(std::memory_order_relaxed) == 0);
+    CHECK(manager.memory().reserved == 0);
+    CHECK(shared_ok.load(std::memory_order_relaxed) > 0);
+    CHECK(exclusive_ok.load(std::memory_order_relaxed) > 0);
+    const auto ms = manager.stats();
+    CHECK(ms.acquire_misses == ms.loads_succeeded + ms.loads_failed);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1173,6 +1297,7 @@ int main(int argc, char** argv) {
         {"stress_scheduler_priority_aging_contention", stress_scheduler_priority_aging_contention},
         {"stress_scheduler_multi_resource_deadlock_free",
          stress_scheduler_multi_resource_deadlock_free},
+        {"stress_shared_lease_and_pinning_contention", stress_shared_lease_and_pinning_contention},
     };
     try {
         if (argc != 2 || !tests.contains(argv[1])) {

@@ -541,6 +541,68 @@ public final class NativeBridgeSmokeTest {
         requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "decoder"),
                       "unregister decoder");
 
+        // SharedLease, pinning & eviction weight over JNI
+        TestLifecycleAdapter sharedAdapter = new TestLifecycleAdapter("shared-weights");
+        requireStatus(NativeBridge.nativeRegisterResource(
+                          managerHandle[0], "shared-m", 512L * 1024, 0, 64L * 1024, sharedAdapter),
+                      "register shared resource");
+        boolean[] pinnedOut = new boolean[1];
+        requireStatus(NativeBridge.nativeIsResourcePinned(managerHandle[0], "shared-m", pinnedOut),
+                      "is pinned default");
+        require(!pinnedOut[0], "resource must be unpinned by default");
+        requireStatus(NativeBridge.nativeSetResourcePinned(managerHandle[0], "shared-m", true),
+                      "pin resource");
+        requireStatus(NativeBridge.nativeIsResourcePinned(managerHandle[0], "shared-m", pinnedOut),
+                      "is pinned after set");
+        require(pinnedOut[0], "resource must report pinned");
+
+        int[] weightOut = new int[1];
+        requireStatus(NativeBridge.nativeGetResourceEvictionWeight(
+                          managerHandle[0], "shared-m", weightOut),
+                      "default eviction weight");
+        require(weightOut[0] == 1, "default eviction weight must be 1");
+        require(NativeBridge.nativeSetResourceEvictionWeight(managerHandle[0], "shared-m", -1)
+                        == AW_INVALID_ARGUMENT,
+                "negative eviction weight must be rejected");
+        requireStatus(NativeBridge.nativeSetResourceEvictionWeight(
+                          managerHandle[0], "shared-m", 10),
+                      "set eviction weight");
+        requireStatus(NativeBridge.nativeGetResourceEvictionWeight(
+                          managerHandle[0], "shared-m", weightOut),
+                      "get updated eviction weight");
+        require(weightOut[0] == 10, "eviction weight must be updated to 10");
+
+        long[] sh1 = new long[1];
+        long[] sh2 = new long[1];
+        requireStatus(NativeBridge.nativeAcquireSharedResource(managerHandle[0], "shared-m", sh1),
+                      "acquire first shared lease");
+        requireStatus(NativeBridge.nativeAcquireSharedResource(managerHandle[0], "shared-m", sh2),
+                      "acquire second concurrent shared lease");
+        Object[] shRes1 = new Object[1];
+        Object[] shRes2 = new Object[1];
+        requireStatus(NativeBridge.nativeSharedLeaseGet(sh1[0], shRes1), "shared lease get 1");
+        requireStatus(NativeBridge.nativeSharedLeaseGet(sh2[0], shRes2), "shared lease get 2");
+        require("shared-weights".equals(shRes1[0]) && shRes1[0] == shRes2[0],
+                "shared leases must expose same weights object");
+        long[] exclBlocked = new long[1];
+        require(NativeBridge.nativeAcquireResource(managerHandle[0], "shared-m", exclBlocked)
+                        == AW_BUSY,
+                "exclusive acquire must return BUSY while shared leases are active");
+        NativeBridge.nativeDestroySharedLease(sh1[0]);
+        NativeBridge.nativeDestroySharedLease(sh2[0]);
+        NativeBridge.nativeDestroySharedLease(0L);
+
+        // Pinned resource must survive trimIdle(), then unload after unpin/explicit unload.
+        long[] trimPinned = new long[1];
+        requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], trimPinned), "trim pinned");
+        require(trimPinned[0] == 0, "pinned resource must be skipped by trimIdle");
+        requireStatus(NativeBridge.nativeSetResourcePinned(managerHandle[0], "shared-m", false),
+                      "unpin resource");
+        requireStatus(NativeBridge.nativeTrimIdle(managerHandle[0], trimPinned), "trim unpinned");
+        require(trimPinned[0] == 1, "unpinned resource must be evicted by trimIdle");
+        requireStatus(NativeBridge.nativeUnregisterResource(managerHandle[0], "shared-m"),
+                      "unregister shared resource");
+
         // Extended scheduler creation with priority aging over JNI
         long[] agingSchedulerHandle = new long[1];
         require(NativeBridge.nativeCreateSchedulerEx(
