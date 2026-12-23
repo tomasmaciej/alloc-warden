@@ -70,7 +70,7 @@ AllocWarden.createManager(budgetBytes = 512L * 1024 * 1024).use { manager ->
 * Cancelling the enclosing coroutine automatically invokes native `aw_task_cancel` (triggering any `StopToken.registerCallback` listeners) and throws `CancellationException`.
 * `ScheduledTask.await()` suspends on a `CompletableDeferred` driven by the native `onComplete` callback without blocking `Dispatchers.IO`.
 * **Edge AI patterns (`v0.3.0`):**
-  * Use `manager.registerCancellable(id, estimate, load = { stop -> ... }, destroy = { ... })` so coroutine cancellation interrupts long model loads mid-initialization.
+  * Use `manager.registerCancellable(id, estimate, load = { stop -> ... }, destroy = { ... })` so `TaskScheduler` / coroutine cancellation interrupts long model loads mid-initialization (direct `acquire()` / `acquireShared()` pass a non-cancellable token).
   * Pass `SchedulerOptions(maxConcurrentTasks = 2, maxPendingTasks = 32, agingIntervalMs = 50L)` to prevent `LOW`/`NORMAL` starvation under continuous `HIGH` traffic.
   * Use `scheduler.executePair<BaseLlm, LoraAdapter, String>("base-llm", "lora-pl") { llm, lora, stop -> ... }` (or `executeMulti` / `submitMulti`) for deadlock-free multi-resource pipelines.
   * Use `manager.acquireShared<Weights>("weights")` / `useSharedLease` for concurrent read-only access, `manager.setPinned("weights", true)` to shield critical weights from LRU/`trimIdle()`, and `manager.setEvictionWeight("weights", 10)` to bias eviction priority.

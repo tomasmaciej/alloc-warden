@@ -325,7 +325,7 @@ final class AllocWardenSwiftTests: XCTestCase {
         let stopErr = AllocWardenError.stopTokenInvalidated
         XCTAssertEqual(
             stopErr.localizedDescription,
-            "StopToken is only valid during task callback execution"
+            "StopToken is only valid during task or cancellable load callback execution"
         )
 
         let manager = try AllocWarden.createManager(budgetBytes: 1024)

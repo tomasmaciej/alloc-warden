@@ -162,6 +162,7 @@ struct TaskScheduler::State {
     std::condition_variable stop_cv;
     std::array<Queue, kPriorityCount> pending;
     std::size_t pending_count = 0;
+    std::size_t multi_pending_count = 0;
     Queue running;
     // Views into Job::resource_ids strings owned by running jobs (erased before removing from
     // running).
@@ -186,46 +187,117 @@ struct TaskScheduler::State {
         return true;
     }
 
-    // Requires mutex. Without aging, checks High -> Normal -> Low in FIFO order, skipping jobs
-    // with any busy resource. With aging enabled, inspects the earliest dispatchable head of each
-    // priority queue and picks the highest effective priority, breaking ties by oldest enqueue_seq.
+    static bool shares_resource(const Job& lhs, const Job& rhs) noexcept {
+        for (const auto& a : lhs.resource_ids) {
+            for (const auto& b : rhs.resource_ids) {
+                if (a == b) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Zero-allocation check against higher-ranked blocked multi-resource jobs in the prefix
+    // [pending[q].begin(), cursors[q]) already scanned in descending rank order.
+    bool conflicts_with_skipped_multi(
+        const Job& candidate,
+        const std::array<Queue::iterator, kPriorityCount>& cursors) const noexcept {
+        for (std::size_t q = 0; q < kPriorityCount; ++q) {
+            for (auto it = pending[q].begin(); it != cursors[q]; ++it) {
+                if ((*it)->resource_ids.size() > 1 && shares_resource(candidate, **it)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Requires mutex. Walks pending queues in descending rank order (effective priority, then
+    // oldest enqueue_seq). When no multi-resource jobs are pending, uses the fast single-pass
+    // path. When multi-resource jobs are pending, higher-ranked blocked multi-resource jobs act
+    // as a non-overtaking barrier for their conflicting resources so single-resource traffic
+    // cannot starve them, while disjoint resources continue to dispatch concurrently.
     NextJob next() {
-        if (options.aging_interval <= std::chrono::milliseconds::zero()) {
+        const bool aging = options.aging_interval > std::chrono::milliseconds::zero();
+        if (multi_pending_count == 0) {
+            if (!aging) {
+                for (std::size_t p = kPriorityCount; p-- > 0;) {
+                    auto& queue = pending[p];
+                    for (auto it = queue.begin(); it != queue.end(); ++it) {
+                        if (all_resources_free(**it)) {
+                            return {p, it};
+                        }
+                    }
+                }
+                return {};
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            NextJob best{};
+            std::size_t best_effective = 0;
+            std::uint64_t best_seq = 0;
             for (std::size_t p = kPriorityCount; p-- > 0;) {
                 auto& queue = pending[p];
                 for (auto it = queue.begin(); it != queue.end(); ++it) {
                     if (all_resources_free(**it)) {
-                        return {p, it};
+                        const auto eff =
+                            effective_priority(p, (*it)->enqueued_at, now, options.aging_interval);
+                        const auto seq = (*it)->enqueue_seq;
+                        if (!best.found() || eff > best_effective ||
+                            (eff == best_effective && seq < best_seq)) {
+                            best = {p, it};
+                            best_effective = eff;
+                            best_seq = seq;
+                        }
+                        break;
                     }
                 }
             }
-            return {};
+            return best;
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        NextJob best{};
-        std::size_t best_effective = 0;
-        std::uint64_t best_seq = 0;
-        for (std::size_t p = kPriorityCount; p-- > 0;) {
-            auto& queue = pending[p];
-            for (auto it = queue.begin(); it != queue.end(); ++it) {
-                if (all_resources_free(**it)) {
-                    const auto eff =
-                        effective_priority(p, (*it)->enqueued_at, now, options.aging_interval);
-                    const auto seq = (*it)->enqueue_seq;
-                    if (!best.found() || eff > best_effective ||
-                        (eff == best_effective && seq < best_seq)) {
-                        best = {p, it};
-                        best_effective = eff;
-                        best_seq = seq;
-                    }
-                    // Queue p is ordered by ascending enqueued_at / enqueue_seq, so later
-                    // entries in the same queue cannot beat this candidate.
-                    break;
+        const auto now =
+            aging ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::array<Queue::iterator, kPriorityCount> cursors{pending[0].begin(), pending[1].begin(),
+                                                            pending[2].begin()};
+        bool saw_skipped_multi = false;
+
+        for (;;) {
+            std::size_t best_p = kPriorityCount;
+            std::size_t best_eff = 0;
+            std::uint64_t best_seq = 0;
+            for (std::size_t p = kPriorityCount; p-- > 0;) {
+                if (cursors[p] == pending[p].end()) {
+                    continue;
+                }
+                const Job& cand = **cursors[p];
+                const std::size_t eff =
+                    aging ? effective_priority(p, cand.enqueued_at, now, options.aging_interval)
+                          : p;
+                const std::uint64_t seq = cand.enqueue_seq;
+                if (best_p == kPriorityCount || eff > best_eff ||
+                    (eff == best_eff && seq < best_seq)) {
+                    best_p = p;
+                    best_eff = eff;
+                    best_seq = seq;
                 }
             }
+            if (best_p == kPriorityCount) {
+                return {};
+            }
+
+            const auto cand_it = cursors[best_p];
+            const Job& cand = **cand_it;
+            if (all_resources_free(cand) &&
+                (!saw_skipped_multi || !conflicts_with_skipped_multi(cand, cursors))) {
+                return {best_p, cand_it};
+            }
+            if (cand.resource_ids.size() > 1) {
+                saw_skipped_multi = true;
+            }
+            ++cursors[best_p];
         }
-        return best;
     }
 };
 
@@ -245,6 +317,7 @@ bool TaskScheduler::TaskHandle::cancel() const {
         return false;
     }
     bool pending = false;
+    bool notify_unblocked = false;
     {
         std::lock_guard lock(state->mutex);
         if (job->phase == Job::Phase::Finished || job->cancellation_requested) {
@@ -256,6 +329,10 @@ bool TaskScheduler::TaskHandle::cancel() const {
                 state->pending[priority_index(job->priority)].erase(job->queue_pos);
                 job->in_queue = false;
                 --state->pending_count;
+                if (job->resource_ids.size() > 1) {
+                    --state->multi_pending_count;
+                    notify_unblocked = state->pending_count > 0;
+                }
             }
             job->phase = Job::Phase::Finished;
             ++state->stats.cancelled;
@@ -263,6 +340,9 @@ bool TaskScheduler::TaskHandle::cancel() const {
         } else {
             job->stop_dispatched = true;
         }
+    }
+    if (notify_unblocked) {
+        state->changed.notify_all();
     }
     if (pending) {
         job->finish({TaskStatus::Cancelled, AcquireError::None, {}});
@@ -401,6 +481,9 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::vector<std::string> resourc
             job->queue_pos = std::prev(queue.end());
             job->in_queue = true;
             ++state_->pending_count;
+            if (job->resource_ids.size() > 1) {
+                ++state_->multi_pending_count;
+            }
             ++state_->stats.submitted;
             state_->stats.pending_peak = std::max(
                 state_->stats.pending_peak, static_cast<std::uint64_t>(state_->pending_count));
@@ -434,6 +517,7 @@ void TaskScheduler::request_stop() {
             pending.splice(pending.end(), state_->pending[p]);
         }
         state_->pending_count = 0;
+        state_->multi_pending_count = 0;
         state_->stats.cancelled += static_cast<std::uint64_t>(pending.size());
         for (const auto& job : pending) {
             job->in_queue = false;
@@ -478,6 +562,8 @@ void TaskScheduler::request_stop() {
 void TaskScheduler::worker(const std::shared_ptr<State>& state) {
     for (;;) {
         std::shared_ptr<Job> job;
+        std::exception_ptr dispatch_error;
+        bool notify_after_dispatch_error = false;
         {
             std::unique_lock lock(state->mutex);
             State::NextJob next;
@@ -492,7 +578,9 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 return;
             }
             job = *next.it;
-            // Perform potentially allocating hash inserts before mutating stats or queue state.
+            // Perform potentially allocating hash inserts before moving job to running.
+            // On allocation failure (e.g. OOM under critical memory pressure), fail the job
+            // cleanly instead of letting an exception escape std::jthread (std::terminate).
             std::size_t inserted = 0;
             try {
                 for (const auto& id : job->resource_ids) {
@@ -503,21 +591,43 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 for (std::size_t i = 0; i < inserted; ++i) {
                     state->busy_resources.erase(job->resource_ids[i]);
                 }
-                throw;
+                dispatch_error = std::current_exception();
+                state->pending[next.priority].erase(next.it);
+                job->in_queue = false;
+                --state->pending_count;
+                if (job->resource_ids.size() > 1) {
+                    --state->multi_pending_count;
+                }
+                job->phase = Job::Phase::Finished;
+                ++state->stats.dispatched;
+                ++state->stats.failed;
+                notify_after_dispatch_error = state->pending_count > 0;
             }
-            const auto wait_ns = elapsed_ns(job->enqueued_at, std::chrono::steady_clock::now());
-            if (wait_ns >
-                std::numeric_limits<std::uint64_t>::max() - state->stats.total_queue_wait_ns) {
-                state->stats.total_queue_wait_ns = std::numeric_limits<std::uint64_t>::max();
-            } else {
-                state->stats.total_queue_wait_ns += wait_ns;
+            if (!dispatch_error) {
+                const auto wait_ns = elapsed_ns(job->enqueued_at, std::chrono::steady_clock::now());
+                if (wait_ns >
+                    std::numeric_limits<std::uint64_t>::max() - state->stats.total_queue_wait_ns) {
+                    state->stats.total_queue_wait_ns = std::numeric_limits<std::uint64_t>::max();
+                } else {
+                    state->stats.total_queue_wait_ns += wait_ns;
+                }
+                state->stats.max_queue_wait_ns = std::max(state->stats.max_queue_wait_ns, wait_ns);
+                ++state->stats.dispatched;
+                state->running.splice(state->running.end(), state->pending[next.priority], next.it);
+                --state->pending_count;
+                if (job->resource_ids.size() > 1) {
+                    --state->multi_pending_count;
+                }
+                job->queue_pos = next.it;
+                job->phase = Job::Phase::Running;
             }
-            state->stats.max_queue_wait_ns = std::max(state->stats.max_queue_wait_ns, wait_ns);
-            ++state->stats.dispatched;
-            state->running.splice(state->running.end(), state->pending[next.priority], next.it);
-            --state->pending_count;
-            job->queue_pos = next.it;
-            job->phase = Job::Phase::Running;
+        }
+        if (dispatch_error) {
+            if (notify_after_dispatch_error) {
+                state->changed.notify_all();
+            }
+            job->finish({TaskStatus::Failed, AcquireError::None, std::move(dispatch_error)});
+            continue;
         }
         TaskResult result{TaskStatus::Completed, AcquireError::None, {}};
         try {

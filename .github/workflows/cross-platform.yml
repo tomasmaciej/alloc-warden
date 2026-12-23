@@ -51,6 +51,8 @@ jobs:
           cmake --install build/macos --prefix "$prefix"
           test -f "$prefix/include/alloc_warden/module.modulemap"
           test -f "$prefix/include/alloc_warden/apple_memory_probe.hpp"
+          test -f "$prefix/share/licenses/AllocWarden/LICENSE"
+          test -f "$prefix/share/licenses/AllocWarden/NOTICE"
 
           cmake -S tests/package_consumer -B /tmp/aw-consumer-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix"
@@ -97,6 +99,8 @@ jobs:
           if (Test-Path C:/aw-consumer-build) { Remove-Item -Recurse -Force C:/aw-consumer-build }
 
           cmake --install build/windows --prefix $prefix
+          if (-not (Test-Path "$prefix/share/licenses/AllocWarden/LICENSE")) { throw "Missing LICENSE" }
+          if (-not (Test-Path "$prefix/share/licenses/AllocWarden/NOTICE")) { throw "Missing NOTICE" }
 
           cmake -S tests/package_consumer -B C:/aw-consumer-build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$prefix"

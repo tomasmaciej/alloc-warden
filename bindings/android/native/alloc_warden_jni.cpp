@@ -322,6 +322,28 @@ class ScopedLocalFrame final {
     bool pushed_ = false;
 };
 
+class ScopedLocalRef final {
+   public:
+    ScopedLocalRef(JNIEnv* env, jobject ref) noexcept : env_(env), ref_(ref) {}
+
+    ~ScopedLocalRef() {
+        if (env_ != nullptr && ref_ != nullptr) {
+            env_->DeleteLocalRef(ref_);
+        }
+    }
+
+    ScopedLocalRef(const ScopedLocalRef&) = delete;
+    ScopedLocalRef& operator=(const ScopedLocalRef&) = delete;
+
+    jobject get() const noexcept {
+        return ref_;
+    }
+
+   private:
+    JNIEnv* env_ = nullptr;
+    jobject ref_ = nullptr;
+};
+
 class ScopedUtfChars final {
    public:
     ScopedUtfChars(JNIEnv* env, jstring value) noexcept : env_(env), value_(value) {
@@ -2127,6 +2149,9 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSetResourceEstimate(
     if (!encode_estimate_for_jlong(estimate, check_resident, check_init, check_working)) {
         return AW_ESTIMATE_REJECTED;
     }
+    // Serialize with nativeRaiseResourceEstimate so concurrent estimate mutations cannot race
+    // with its jlong-range read-check-raise sequence.
+    std::lock_guard lock(manager_wrapper->state->mutex);
     return static_cast<jint>(
         aw_manager_set_estimate(manager_wrapper->manager, id_utf.get(), estimate));
 }
@@ -2479,26 +2504,21 @@ Java_io_github_tomasmaciej_allocwarden_NativeBridge_nativeSchedulerSubmitMulti(
         id_strings.reserve(static_cast<std::size_t>(id_count));
         c_ids.reserve(static_cast<std::size_t>(id_count));
         for (jsize i = 0; i < id_count; ++i) {
-            jobject elem = env->GetObjectArrayElement(ids, i);
+            ScopedLocalRef elem(env, env->GetObjectArrayElement(ids, i));
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
-                if (elem != nullptr) {
-                    env->DeleteLocalRef(elem);
-                }
                 return AW_INVALID_ARGUMENT;
             }
-            if (elem == nullptr) {
+            if (elem.get() == nullptr) {
                 return AW_INVALID_ARGUMENT;
             }
-            ScopedUtfChars id_utf(env, static_cast<jstring>(elem));
-            const bool valid = id_utf.get() != nullptr && *id_utf.get() != '\0';
-            if (valid) {
-                id_strings.emplace_back(id_utf.get());
-            }
-            env->DeleteLocalRef(elem);
-            if (!valid) {
+            // Destroyed in reverse order: ReleaseStringUTFChars runs before DeleteLocalRef,
+            // including on bad_alloc from emplace_back().
+            ScopedUtfChars id_utf(env, static_cast<jstring>(elem.get()));
+            if (id_utf.get() == nullptr || *id_utf.get() == '\0') {
                 return AW_INVALID_ARGUMENT;
             }
+            id_strings.emplace_back(id_utf.get());
         }
         for (const auto& str : id_strings) {
             c_ids.push_back(str.c_str());

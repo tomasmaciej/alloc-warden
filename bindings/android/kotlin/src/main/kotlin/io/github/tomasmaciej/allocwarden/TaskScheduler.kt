@@ -4,21 +4,91 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
+import kotlin.concurrent.withLock
 import kotlin.concurrent.write
 
 private class StopCallbackAdapter(
+    private val invocationDepth: ThreadLocal<Int>,
     private val callback: () -> Unit,
 ) : NativeStopCallback {
     override fun onStop() {
-        callback()
+        val prev = invocationDepth.get() ?: 0
+        invocationDepth.set(prev + 1)
+        try {
+            callback()
+        } finally {
+            if (prev == 0) {
+                invocationDepth.remove()
+            } else {
+                invocationDepth.set(prev)
+            }
+        }
+    }
+}
+
+private class StopCallbackRegistration(
+    initialRawCallback: Long,
+    private val invocationDepth: ThreadLocal<Int>,
+    private val onDestroyed: (StopCallbackRegistration) -> Unit,
+) : AutoCloseable {
+    private val stateLock = ReentrantLock()
+    private val destroyedCondition = stateLock.newCondition()
+    private var rawCallback: Long = initialRawCallback
+    private var closing: Boolean = false
+    private var destroyed: Boolean = false
+
+    override fun close() {
+        // Re-entrant close() from inside its own onStop() callback avoids self-deadlock;
+        // destruction is safely deferred until StopToken.invalidate().
+        if ((invocationDepth.get() ?: 0) > 0) {
+            return
+        }
+
+        val handleToDestroy: Long = stateLock.withLock {
+            if (destroyed) {
+                return
+            }
+            if (closing) {
+                var interrupted = false
+                while (!destroyed) {
+                    try {
+                        destroyedCondition.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt()
+                }
+                return
+            }
+            closing = true
+            val raw = rawCallback
+            rawCallback = 0L
+            raw
+        }
+
+        try {
+            if (handleToDestroy != 0L) {
+                // Blocks until any in-flight native onStop() invocation has returned.
+                NativeBridge.nativeDestroyStopCallback(handleToDestroy)
+            }
+        } finally {
+            stateLock.withLock {
+                destroyed = true
+                destroyedCondition.signalAll()
+            }
+            onDestroyed(this)
+        }
     }
 }
 
 class StopToken internal constructor(initialHandle: Long) {
     private val lock = ReentrantReadWriteLock()
-    private val registrations = mutableListOf<NativeHandle>()
+    private val registrations = mutableListOf<StopCallbackRegistration>()
 
     @Volatile
     private var rawHandle: Long = initialHandle
@@ -26,7 +96,9 @@ class StopToken internal constructor(initialHandle: Long) {
     val isStopRequested: Boolean
         get() = lock.read {
             val handle = rawHandle
-            check(handle != 0L) { "StopToken is only valid during task callback execution" }
+            check(handle != 0L) {
+                "StopToken is only valid during task or cancellable load callback execution"
+            }
             val out = BooleanArray(1)
             val status = NativeBridge.nativeStopRequested(handle, out)
             checkStatus(status, "stopRequested")
@@ -35,25 +107,24 @@ class StopToken internal constructor(initialHandle: Long) {
 
     fun registerCallback(onStop: () -> Unit): AutoCloseable {
         val out = LongArray(1)
-        val adapter = StopCallbackAdapter(onStop)
-        val registrationHandle = lock.read {
+        val depth = ThreadLocal<Int>()
+        val adapter = StopCallbackAdapter(depth, onStop)
+        return lock.read {
             val handle = rawHandle
-            check(handle != 0L) { "StopToken is only valid during task callback execution" }
+            check(handle != 0L) {
+                "StopToken is only valid during task or cancellable load callback execution"
+            }
             val status = NativeBridge.nativeRegisterStopCallback(handle, adapter, out)
             checkStatus(status, "registerStopCallback")
-            val nativeHandle = NativeHandle(out[0], "StopCallback") { raw ->
-                NativeBridge.nativeDestroyStopCallback(raw)
+            val reg = StopCallbackRegistration(out[0], depth) { completed ->
+                synchronized(registrations) {
+                    registrations.remove(completed)
+                }
             }
             synchronized(registrations) {
-                registrations.add(nativeHandle)
+                registrations.add(reg)
             }
-            nativeHandle
-        }
-        return AutoCloseable {
-            synchronized(registrations) {
-                registrations.remove(registrationHandle)
-            }
-            registrationHandle.close()
+            reg
         }
     }
 
@@ -66,6 +137,8 @@ class StopToken internal constructor(initialHandle: Long) {
             registrations.clear()
             copy
         }
+        // Waits for any concurrent reg.close() to finish nativeDestroyStopCallback before
+        // returning to native C++ where aw_stop_token will be destroyed.
         dangling.forEach { it.close() }
     }
 }

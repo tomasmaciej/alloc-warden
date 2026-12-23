@@ -15,7 +15,7 @@ repositories {
     mavenCentral()
 }
 
-val androidStubs by sourceSets.creating
+val androidStubs = sourceSets.create("androidStubs")
 
 dependencies {
     implementation(project(":"))
@@ -67,6 +67,7 @@ tasks.jar {
 
 tasks.test {
     useJUnitPlatform()
+    jvmArgs("-Xcheck:jni")
     systemProperty("java.library.path", nativeLibDirProvider.get())
     if (JavaVersion.current() >= JavaVersion.VERSION_24) {
         jvmArgs("--enable-native-access=ALL-UNNAMED")

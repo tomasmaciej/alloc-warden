@@ -1002,6 +1002,49 @@ void shared_lease_lifecycle() {
     auto cancelled = manager.acquire_shared("weights", stopped.get_token());
     CHECK(!cancelled && cancelled.error == AcquireError::Cancelled && loads == 1);
 
+    // Mid-load cancellation on acquire_shared aborts cleanly to Unloaded.
+    std::latch sh_entered(1), sh_stop_fired(1);
+    CHECK(manager.register_resource(
+        {.id = "sh_abort",
+         .memory = {30, 15, 5},
+         .cancellable_factory = [&](std::stop_token stop) -> std::unique_ptr<Resource> {
+             std::stop_callback cb(stop, [&] { sh_stop_fired.count_down(); });
+             sh_entered.count_down();
+             sh_stop_fired.wait();
+             return stop.stop_requested() ? nullptr : std::make_unique<FakeResource>(live);
+         }}));
+    std::stop_source sh_abort_src;
+    ResourceManager::SharedAcquireResult sh_abort_res{AcquireError::None, {}};
+    std::jthread sh_loader(
+        [&] { sh_abort_res = manager.acquire_shared("sh_abort", sh_abort_src.get_token()); });
+    sh_entered.wait();
+    CHECK(manager.state("sh_abort") == ResourceState::Loading);
+    sh_abort_src.request_stop();
+    sh_loader.join();
+    CHECK(!sh_abort_res && sh_abort_res.error == AcquireError::Cancelled);
+    CHECK(manager.state("sh_abort") == ResourceState::Unloaded && manager.memory().reserved == 0);
+
+    // Late-stop on acquire_shared retains completed resource in Ready state without leaking.
+    std::latch sh_late_entered(1), sh_late_release(1);
+    CHECK(manager.register_resource(
+        {.id = "sh_late", .memory = {30, 15, 5}, .cancellable_factory = [&](std::stop_token) {
+             sh_late_entered.count_down();
+             sh_late_release.wait();
+             return std::make_unique<FakeResource>(live);
+         }}));
+    std::stop_source sh_late_src;
+    ResourceManager::SharedAcquireResult sh_late_res{AcquireError::None, {}};
+    std::jthread sh_late_loader(
+        [&] { sh_late_res = manager.acquire_shared("sh_late", sh_late_src.get_token()); });
+    sh_late_entered.wait();
+    sh_late_src.request_stop();
+    sh_late_release.count_down();
+    sh_late_loader.join();
+    CHECK(!sh_late_res && sh_late_res.error == AcquireError::Cancelled);
+    CHECK(live == 1 && manager.state("sh_late") == ResourceState::Ready);
+    CHECK(manager.memory().reserved == 30);
+    CHECK(manager.unload("sh_late") && live == 0);
+
     // Multiple SharedLeases can safely outlive manager destruction concurrently.
     int outlive_live = 0, outlive_loads = 0;
     ResourceManager::SharedLease kept1;

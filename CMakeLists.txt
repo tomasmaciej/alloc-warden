@@ -337,7 +337,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             scheduler_parallel_budget scheduler_concurrent_submit
             scheduler_completion_callback scheduler_concurrent_stop scheduler_large_queue_priority
             scheduler_stats scheduler_cancellable_factory scheduler_priority_aging
-            scheduler_multi_resource)
+            scheduler_multi_resource scheduler_multi_resource_anti_starvation)
         add_test(NAME ${test_name} COMMAND alloc_warden_scheduler_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
     endforeach()
@@ -468,6 +468,7 @@ if(BUILD_TESTING AND ALLOC_WARDEN_BUILD_TESTS)
             if(NOT ALLOC_WARDEN_ENABLE_SANITIZERS AND NOT ALLOC_WARDEN_ENABLE_TSAN)
                 add_test(NAME android_jni_smoke
                     COMMAND "${Java_JAVA_EXECUTABLE}"
+                        -Xcheck:jni
                         "-Djava.library.path=$<TARGET_FILE_DIR:alloc_warden_android_jni_host>"
                         -cp "${ALLOC_WARDEN_JNI_TEST_CLASSES}"
                         io.github.tomasmaciej.allocwarden.NativeBridgeSmokeTest)

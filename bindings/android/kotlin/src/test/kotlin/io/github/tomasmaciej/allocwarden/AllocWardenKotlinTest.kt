@@ -888,11 +888,37 @@ class AllocWardenKotlinTest {
             assertEquals(ResourceState.UNLOADED, manager.state("heavy-keep"))
             assertEquals(ResourceState.UNLOADED, manager.state("incoming"))
 
+            // Type mismatch on acquireShared must not leak native lease.
+            assertFailsWith<ClassCastException> {
+                manager.acquireShared<String>("pinned-base")
+            }
+            assertEquals(ResourceState.READY, manager.state("pinned-base"))
+
             // Unpinning allows trimIdle() to evict "pinned-base".
             manager.setPinned("pinned-base", false)
             assertEquals(1L, manager.trimIdle())
             assertEquals(ResourceState.UNLOADED, manager.state("pinned-base"))
             assertEquals(4, destroys.get())
         }
+
+        // SharedResourceLease use-after-close and outliving manager.close().
+        val outliveDestroys = AtomicInteger(0)
+        val m2 = AllocWarden.createManager(100L)
+        m2.register(
+            id = "weights",
+            estimate = MemoryEstimate(residentBytes = 20L, workingExtraBytes = 5L),
+            load = { DummyModel("shared-outlive") },
+            destroy = { outliveDestroys.incrementAndGet() },
+        )
+        val lease1 = m2.acquireShared<DummyModel>("weights")
+        val lease2 = m2.acquireShared<DummyModel>("weights")
+        m2.close()
+        assertEquals(0, outliveDestroys.get())
+        assertEquals("shared-outlive", lease1.get().name)
+        lease1.close()
+        assertFailsWith<IllegalStateException> { lease1.get() }
+        assertEquals(0, outliveDestroys.get())
+        lease2.close()
+        assertEquals(1, outliveDestroys.get())
     }
 }

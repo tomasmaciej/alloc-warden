@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -336,6 +337,91 @@ BenchmarkResult bench_c_api_submit_ex_burst_512_4w(const BenchmarkConfig& cfg) {
     return result;
 }
 
+BenchmarkResult bench_manager_acquire_shared_hit(const BenchmarkConfig& cfg) {
+    ResourceManager manager(64ULL * 1024ULL * 1024ULL);
+    (void)manager.register_resource(
+        {"shared_weights", {1024, 256, 128}, [] { return std::make_unique<DummyResource>(); }});
+    {
+        auto warm = manager.acquire_shared("shared_weights");
+        if (!warm) {
+            throw std::runtime_error("warm acquire_shared failed");
+        }
+    }
+    return measure("manager_acquire_shared_hit", scaled_ops(10000, cfg.scale), cfg,
+                   [&](std::size_t ops) {
+                       for (std::size_t i = 0; i < ops; ++i) {
+                           auto res = manager.acquire_shared("shared_weights");
+                           do_not_optimize(res.lease.get() != nullptr ? 1u : 0u);
+                       }
+                   });
+}
+
+BenchmarkResult bench_scheduler_multi_resource_pair_4w(const BenchmarkConfig& cfg) {
+    constexpr std::size_t kResources = 8;
+    auto manager = std::make_shared<ResourceManager>(64ULL * 1024ULL * 1024ULL);
+    std::vector<std::string> ids;
+    ids.reserve(kResources);
+    for (std::size_t i = 0; i < kResources; ++i) {
+        std::string id = "mr" + std::to_string(i);
+        (void)manager->register_resource(
+            {id, {1024, 0, 128}, [] { return std::make_unique<DummyResource>(); }});
+        (void)manager->acquire(id);
+        ids.push_back(std::move(id));
+    }
+    const std::size_t burst = scaled_ops(512, cfg.scale);
+    const std::size_t max_pending = std::max<std::size_t>(burst, 64);
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4, .max_pending_tasks = max_pending});
+
+    return measure("scheduler_multi_resource_pair_4w", burst, cfg, [&](std::size_t ops) {
+        std::vector<TaskScheduler::TaskHandle> handles;
+        handles.reserve(ops);
+        for (std::size_t i = 0; i < ops; ++i) {
+            const std::size_t a = (i * 2) & (kResources - 1);
+            const std::size_t b = (a + 1) & (kResources - 1);
+            handles.push_back(scheduler.submit(
+                std::vector<std::string>{ids[a], ids[b]},
+                [](std::span<Resource* const>, std::stop_token) {}, TaskPriority::Normal));
+        }
+        for (auto& h : handles) {
+            do_not_optimize(static_cast<int>(h.result().get().status));
+        }
+    });
+}
+
+BenchmarkResult bench_scheduler_burst_1024_aging_4w(const BenchmarkConfig& cfg) {
+    constexpr std::size_t kResources = 8;
+    auto manager = std::make_shared<ResourceManager>(64ULL * 1024ULL * 1024ULL);
+    std::vector<std::string> ids;
+    ids.reserve(kResources);
+    for (std::size_t i = 0; i < kResources; ++i) {
+        std::string id = "ag" + std::to_string(i);
+        (void)manager->register_resource(
+            {id, {1024, 0, 128}, [] { return std::make_unique<DummyResource>(); }});
+        (void)manager->acquire(id);
+        ids.push_back(std::move(id));
+    }
+    const std::size_t burst = scaled_ops(1024, cfg.scale);
+    const std::size_t max_pending = std::max<std::size_t>(burst, 64);
+    TaskScheduler scheduler(manager, {.max_concurrent_tasks = 4,
+                                      .max_pending_tasks = max_pending,
+                                      .aging_interval = std::chrono::milliseconds(50)});
+
+    return measure("scheduler_burst_1024_aging_4w", burst, cfg, [&](std::size_t ops) {
+        std::vector<TaskScheduler::TaskHandle> handles;
+        handles.reserve(ops);
+        for (std::size_t i = 0; i < ops; ++i) {
+            const auto prio = (i % 3 == 0)   ? TaskPriority::Low
+                              : (i % 3 == 1) ? TaskPriority::Normal
+                                             : TaskPriority::High;
+            handles.push_back(scheduler.submit(
+                ids[i & (kResources - 1)], [](Resource&, std::stop_token) {}, prio));
+        }
+        for (auto& h : handles) {
+            do_not_optimize(static_cast<int>(h.result().get().status));
+        }
+    });
+}
+
 BenchmarkResult bench_calibration_pss_16_samples(const BenchmarkConfig& cfg) {
     auto make_obs = [](int tick, Bytes pss) {
         MemoryObservation obs;
@@ -431,6 +517,9 @@ int main(int argc, char** argv) {
         {"scheduler_burst_1024_4w", bench_scheduler_burst_1024_4w},
         {"c_api_acquire_hit", bench_c_api_acquire_hit},
         {"c_api_submit_ex_burst_512_4w", bench_c_api_submit_ex_burst_512_4w},
+        {"manager_acquire_shared_hit", bench_manager_acquire_shared_hit},
+        {"scheduler_multi_resource_pair_4w", bench_scheduler_multi_resource_pair_4w},
+        {"scheduler_burst_1024_aging_4w", bench_scheduler_burst_1024_aging_4w},
         {"calibration_pss_16_samples", bench_calibration_pss_16_samples},
     };
 

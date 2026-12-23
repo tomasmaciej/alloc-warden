@@ -1,6 +1,7 @@
 #include "alloc_warden/alloc_warden.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -187,6 +188,8 @@ aw_task_result map_task_result(const aw::TaskResult& result) {
                 std::rethrow_exception(result.exception);
             } catch (const CallbackFailure& failure) {
                 mapped.callback_status = failure.status;
+            } catch (const std::bad_alloc&) {
+                mapped.callback_status = AW_OUT_OF_MEMORY;
             } catch (...) {
             }
         }
@@ -850,13 +853,19 @@ aw_status aw_scheduler_submit_multi_ex(aw_scheduler* scheduler, const char* cons
                 std::move(resource_ids),
                 [callback, context](std::span<aw::Resource* const> resources,
                                     std::stop_token token) {
-                    std::vector<void*> natives;
-                    natives.reserve(resources.size());
-                    for (aw::Resource* res : resources) {
-                        natives.push_back(static_cast<CallbackResource*>(res)->native_);
+                    constexpr size_t kInlineResources = 8;
+                    std::array<void*, kInlineResources> inline_natives{};
+                    std::vector<void*> heap_natives;
+                    void** native_ptr = inline_natives.data();
+                    if (resources.size() > kInlineResources) {
+                        heap_natives.resize(resources.size());
+                        native_ptr = heap_natives.data();
+                    }
+                    for (size_t i = 0; i < resources.size(); ++i) {
+                        native_ptr[i] = static_cast<CallbackResource*>(resources[i])->native_;
                     }
                     const aw_stop_token stop{std::move(token)};
-                    const auto code = callback(context, natives.data(), natives.size(), &stop);
+                    const auto code = callback(context, native_ptr, resources.size(), &stop);
                     if (code != AW_OK)
                         throw CallbackFailure{code};
                 },
