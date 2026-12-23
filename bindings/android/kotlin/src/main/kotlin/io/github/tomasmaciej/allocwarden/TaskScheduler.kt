@@ -116,15 +116,20 @@ class StopToken internal constructor(initialHandle: Long) {
             }
             val status = NativeBridge.nativeRegisterStopCallback(handle, adapter, out)
             checkStatus(status, "registerStopCallback")
-            val reg = StopCallbackRegistration(out[0], depth) { completed ->
-                synchronized(registrations) {
-                    registrations.remove(completed)
+            try {
+                val reg = StopCallbackRegistration(out[0], depth) { completed ->
+                    synchronized(registrations) {
+                        registrations.remove(completed)
+                    }
                 }
+                synchronized(registrations) {
+                    registrations.add(reg)
+                }
+                reg
+            } catch (t: Throwable) {
+                NativeBridge.nativeDestroyStopCallback(out[0])
+                throw t
             }
-            synchronized(registrations) {
-                registrations.add(reg)
-            }
-            reg
         }
     }
 
