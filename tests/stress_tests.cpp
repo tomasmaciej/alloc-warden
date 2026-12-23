@@ -120,13 +120,16 @@ void stress_lru_trim_contention() {
     std::jthread trimmer([&] {
         start_gate.arrive_and_wait();
         int step = 0;
-        while (!done.load(std::memory_order_acquire)) {
+        do {
             trimmed_total.fetch_add(manager.trim_idle(), std::memory_order_relaxed);
             const Bytes next_budget = (step++ % 2 == 0) ? kTightBudget : kBaseBudget;
             (void)manager.set_budget(next_budget);
             check_snapshot_invariants(manager.memory());
             std::this_thread::yield();
-        }
+        } while (!done.load(std::memory_order_acquire));
+        // Perform one final trim after workers finish so delayed scheduling cannot leave
+        // trimmed_total at zero while idle resources remain.
+        trimmed_total.fetch_add(manager.trim_idle(), std::memory_order_relaxed);
     });
 
     std::jthread observer([&] {
@@ -353,7 +356,7 @@ void stress_pressure_admission_race() {
         refresher_threads.emplace_back([&] {
             start_gate.arrive_and_wait();
             std::uint64_t last_rev = 0;
-            while (!done.load(std::memory_order_acquire)) {
+            do {
                 const auto result = controller.refresh(*manager, probe);
                 CHECK(result.pressure == MemoryPressure::Normal ||
                       result.pressure == MemoryPressure::Low ||
@@ -364,7 +367,7 @@ void stress_pressure_admission_race() {
                 last_rev = snap.revision;
                 refreshes.fetch_add(1, std::memory_order_relaxed);
                 std::this_thread::yield();
-            }
+            } while (!done.load(std::memory_order_acquire));
         });
     }
 
@@ -1218,6 +1221,7 @@ void stress_shared_lease_and_pinning_contention() {
                 } else {
                     CHECK(res.error == AcquireError::Busy ||
                           res.error == AcquireError::BudgetExceeded);
+                    std::this_thread::yield();
                 }
                 check_snapshot_invariants(manager.memory());
             }
@@ -1231,7 +1235,8 @@ void stress_shared_lease_and_pinning_contention() {
             std::mt19937_64 rng(std::uint64_t{0xE4C10000u} + static_cast<std::uint64_t>(w));
             std::uniform_int_distribution<int> pick(0, kResources - 1);
             start_gate.arrive_and_wait();
-            for (int iter = 0; iter < kIterations / 2; ++iter) {
+            for (int iter = 0;
+                 iter < kIterations || exclusive_ok.load(std::memory_order_relaxed) == 0; ++iter) {
                 const int idx = pick(rng);
                 auto res = manager.acquire("sp-" + std::to_string(idx));
                 if (res) {
@@ -1249,6 +1254,7 @@ void stress_shared_lease_and_pinning_contention() {
                 } else {
                     CHECK(res.error == AcquireError::Busy ||
                           res.error == AcquireError::BudgetExceeded);
+                    std::this_thread::yield();
                 }
                 check_snapshot_invariants(manager.memory());
             }
