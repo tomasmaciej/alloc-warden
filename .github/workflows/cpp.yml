@@ -128,6 +128,8 @@ jobs:
           cmake --install build/shared --prefix "$prefix"
 
           readelf -d "$prefix"/lib*/liballoc_warden_c.so | grep -q 'SONAME.*liballoc_warden_c\.so\.1'
+          test -f "$prefix/share/licenses/AllocWarden/LICENSE"
+          test -f "$prefix/share/licenses/AllocWarden/NOTICE"
 
           pc_dir="$(dirname "$(find "$prefix" -name alloc_warden.pc | head -n 1)")"
           PKG_CONFIG_PATH="$pc_dir" pkg-config --validate alloc_warden

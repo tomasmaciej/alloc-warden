@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(AllocWarden VERSION 0.2.0 LANGUAGES C CXX)
+project(AllocWarden VERSION 0.3.0 LANGUAGES C CXX)
 
 option(ALLOC_WARDEN_ENABLE_SANITIZERS "Enable ASan and UBSan (GCC/Clang)" OFF)
 option(ALLOC_WARDEN_ENABLE_TSAN "Enable ThreadSanitizer (GCC/Clang)" OFF)
@@ -270,6 +270,12 @@ if(ALLOC_WARDEN_INSTALL)
 
     install(FILES ${ALLOC_WARDEN_PC_FILES}
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    )
+
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/AllocWarden"
     )
 endif()
 

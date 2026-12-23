@@ -36,7 +36,7 @@ cmake --install build/shared --prefix /usr/local
 **CMake `find_package`:**
 
 ```cmake
-find_package(AllocWarden 0.2 CONFIG REQUIRED)
+find_package(AllocWarden 0.3 CONFIG REQUIRED)
 
 # Static C++20 runtime
 target_link_libraries(my_cpp_app PRIVATE AllocWarden::Runtime)
@@ -153,6 +153,15 @@ int main(void) {
 * **Unregister & bidirectional estimates:** Call `manager->unregister_resource("llm-4b")` (`aw_manager_unregister`) once a resource is `Unloaded` to remove it and destroy captured factory state outside the manager lock. Use `manager->set_memory_estimate(id, estimate)` (`aw_manager_set_estimate`) to raise or lower an unloaded resource's estimate.
 * **Stateful hysteresis:** Create a long-lived `alloc_warden::MemoryPressureController` with `.hysteresis = 64ULL * 1024 * 1024` (or `aw_pressure_controller_create` in C11) and poll `refresh(*manager, probe)` / query `last_pressure()`.
 * **Telemetry:** Inspect `manager->stats()` (`aw_manager_get_stats`) for cache hits/misses, load outcomes, LRU/manual/trim evictions, and rejection counts, and `scheduler.stats()` (`aw_scheduler_get_stats`) for `submitted`, `dispatched`, terminal counts, live queue gauges, and queue wait latency (`total_queue_wait_ns / dispatched`).
+
+---
+
+## Edge AI Patterns (`v0.3.0`)
+
+* **Cancellable resource factories:** Provide `ResourceSpec::cancellable_factory` (`std::unique_ptr<Resource>(std::stop_token)`) in C++20 or `aw_manager_register_ex` (`aw_resource_spec_ex`) in C11. `TaskScheduler` automatically forwards each task's `stop_token` into `ResourceManager::acquire(id, stop)`, so cancelling a task or calling `request_stop()` interrupts long model loads cleanly.
+* **Anti-starvation priority aging:** Set `SchedulerOptions::aging_interval` (e.g., `50ms`) in C++20 or use `aw_scheduler_create_ex` (`aw_scheduler_options_ex::aging_interval_ms`) in C11 to promote waiting `Low` and `Normal` tasks upward one priority level per elapsed interval.
+* **Deadlock-free multi-resource tasks:** Submit a list of unique IDs with `scheduler.submit(std::vector<std::string>{"base-llm", "lora-pl"}, ...)` (or `aw_scheduler_submit_multi_ex` in C11). Resources are reserved atomically and acquired in deterministic sorted order while being delivered to the callback in caller-specified order.
+* **Shared read-only leases, pinning & eviction weights:** Use `manager->acquire_shared(id)` (`aw_manager_acquire_shared`) for concurrent read-only access to immutable weights while reserving per-reader `working_extra`. Protect critical models from automatic LRU eviction and `trim_idle()` with `set_pinned(id, true)` (`aw_manager_set_pinned`), and bias eviction order with `set_eviction_weight(id, weight)` (`aw_manager_set_eviction_weight`; lower weights are evicted first).
 
 ---
 

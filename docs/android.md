@@ -4,8 +4,8 @@
 
 ## Modules
 
-* **Native JNI bridge (`bindings/android/CMakeLists.txt`):** compiles `liballoc_warden_android.so` with strict ELF symbol visibility (41 JNI symbols via `alloc_warden_android.version`: `JNI_OnLoad`, `JNI_OnUnload`, and 39 `NativeBridge_*` entry points), `-Wconversion -Wsign-conversion -Wshadow`, and `-Wl,-z,max-page-size=16384` for Android 15+ (API 35) 16 KB page-size alignment.
-* **Core Kotlin binding (`bindings/android/kotlin`, package `io.github.tomasmaciej.allocwarden`):** idiomatic wrappers over `NativeBridge`, lock-free atomic `NativeHandle`, dynamic `unregister()` / `setEstimate()`, `ResourceManager.stats()` / `TaskScheduler.stats()`, coroutine-native `TaskScheduler`, `MemoryProbe`, stateful `MemoryPressureController`, `calibrateMemory`, and `AndroidMemoryTrimController`.
+* **Native JNI bridge (`bindings/android/CMakeLists.txt`):** compiles `liballoc_warden_android.so` with strict ELF symbol visibility (51 JNI symbols via `alloc_warden_android.version`: `JNI_OnLoad`, `JNI_OnUnload`, and 49 `NativeBridge_*` entry points), `-Wconversion -Wsign-conversion -Wshadow`, and `-Wl,-z,max-page-size=16384` for Android 15+ (API 35) 16 KB page-size alignment.
+* **Core Kotlin binding (`bindings/android/kotlin`, package `io.github.tomasmaciej.allocwarden`):** idiomatic wrappers over `NativeBridge`, lock-free atomic `NativeHandle`, cancellable factories (`registerCancellable()`), `SharedResourceLease` (`acquireShared()` / `useSharedLease()`), pinning & eviction weights (`setPinned()` / `setEvictionWeight()`), dynamic `unregister()` / `setEstimate()`, `ResourceManager.stats()` / `TaskScheduler.stats()`, coroutine-native `TaskScheduler` (with priority aging and multi-resource `submitMulti()` / `executeMulti()` / `executePair()`), `MemoryProbe`, stateful `MemoryPressureController`, `calibrateMemory`, and `AndroidMemoryTrimController`.
 * **Android lifecycle adapter (`bindings/android/android-integration`):** `AllocWardenComponentCallbacks` implementing `ComponentCallbacks2` and offloading trim work off the Main Thread.
 
 ---
@@ -69,6 +69,11 @@ AllocWarden.createManager(budgetBytes = 512L * 1024 * 1024).use { manager ->
 
 * Cancelling the enclosing coroutine automatically invokes native `aw_task_cancel` (triggering any `StopToken.registerCallback` listeners) and throws `CancellationException`.
 * `ScheduledTask.await()` suspends on a `CompletableDeferred` driven by the native `onComplete` callback without blocking `Dispatchers.IO`.
+* **Edge AI patterns (`v0.3.0`):**
+  * Use `manager.registerCancellable(id, estimate, load = { stop -> ... }, destroy = { ... })` so coroutine cancellation interrupts long model loads mid-initialization.
+  * Pass `SchedulerOptions(maxConcurrentTasks = 2, maxPendingTasks = 32, agingIntervalMs = 50L)` to prevent `LOW`/`NORMAL` starvation under continuous `HIGH` traffic.
+  * Use `scheduler.executePair<BaseLlm, LoraAdapter, String>("base-llm", "lora-pl") { llm, lora, stop -> ... }` (or `executeMulti` / `submitMulti`) for deadlock-free multi-resource pipelines.
+  * Use `manager.acquireShared<Weights>("weights")` / `useSharedLease` for concurrent read-only access, `manager.setPinned("weights", true)` to shield critical weights from LRU/`trimIdle()`, and `manager.setEvictionWeight("weights", 10)` to bias eviction priority.
 
 ---
 
@@ -114,7 +119,7 @@ application.registerComponentCallbacks(callbacks)
 
 ## R8 / ProGuard Rules
 
-* `alloc-warden-kotlin-*.jar` automatically embeds `META-INF/proguard/alloc-warden.pro`, preserving `NativeBridge` native methods and the JNI callback interfaces (`NativeResourceAdapter`, `NativeTaskCallback`, `NativeStopCallback`).
+* `alloc-warden-kotlin-*.jar` automatically embeds `META-INF/proguard/alloc-warden.pro`, preserving `NativeBridge` native methods and the JNI callback interfaces (`NativeResourceAdapter`, `NativeCancellableResourceAdapter`, `NativeTaskCallback`, `NativeMultiTaskCallback`, `NativeStopCallback`), as well as `META-INF/LICENSE` and `META-INF/NOTICE`.
 * An identical copy is provided at `bindings/android/consumer-rules.pro` for Android Library (`com.android.library`) `consumerProguardFiles`.
 
 ---
