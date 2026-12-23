@@ -111,6 +111,10 @@ public final class NativeBridge {
     public static native int nativeSchedulerSubmit(long schedulerHandle, String id, int priority,
                                                     Object taskCallback, long[] outTaskHandle);
 
+    public static native int nativeSchedulerSubmitMulti(long schedulerHandle, String[] ids,
+                                                         int priority, Object taskCallback,
+                                                         long[] outTaskHandle);
+
     public static native void nativeDestroyTask(long taskHandle);
 
     public static native int nativeTaskCancel(long taskHandle, boolean[] outAccepted);

@@ -70,11 +70,17 @@ class StopToken internal constructor(initialHandle: Long) {
     }
 }
 
+internal interface TaskOutcomeAdapter<R> {
+    val completion: CompletableDeferred<TaskOutcome<R>>
+
+    fun decodeOutcome(status: Int, acquireStatus: Int, callbackStatus: Int): TaskOutcome<R>
+}
+
 internal class TaskCallbackAdapter<T : Any, R>(
     private val resourceType: Class<T>,
     private val block: (T, StopToken) -> R,
-) : NativeTaskCallback {
-    val completion: CompletableDeferred<TaskOutcome<R>> = CompletableDeferred()
+) : NativeTaskCallback, TaskOutcomeAdapter<R> {
+    override val completion: CompletableDeferred<TaskOutcome<R>> = CompletableDeferred()
 
     @Volatile
     var value: R? = null
@@ -113,7 +119,64 @@ internal class TaskCallbackAdapter<T : Any, R>(
     }
 
     @Suppress("UNCHECKED_CAST")
-    fun decodeOutcome(status: Int, acquireStatus: Int, callbackStatus: Int): TaskOutcome<R> =
+    override fun decodeOutcome(status: Int, acquireStatus: Int, callbackStatus: Int): TaskOutcome<R> =
+        when (TaskStatus.fromNative(status)) {
+            TaskStatus.COMPLETED -> TaskOutcome.Completed(value as R)
+            TaskStatus.CANCELLED -> TaskOutcome.Cancelled
+            TaskStatus.RESOURCE_UNAVAILABLE ->
+                TaskOutcome.ResourceUnavailable(AllocWardenStatus.fromCode(acquireStatus))
+            TaskStatus.FAILED ->
+                TaskOutcome.Failed(
+                    status = AllocWardenStatus.fromCode(callbackStatus),
+                    cause = failure,
+                )
+            TaskStatus.QUEUE_FULL -> TaskOutcome.QueueFull
+            TaskStatus.STOPPED -> TaskOutcome.Stopped
+        }
+}
+
+internal class MultiTaskCallbackAdapter<R>(
+    private val block: (List<Any>, StopToken) -> R,
+) : NativeMultiTaskCallback, TaskOutcomeAdapter<R> {
+    override val completion: CompletableDeferred<TaskOutcome<R>> = CompletableDeferred()
+
+    @Volatile
+    var value: R? = null
+        private set
+
+    @Volatile
+    var failure: Throwable? = null
+        private set
+
+    override fun execute(resources: Array<Any>, stopTokenHandle: Long): Int {
+        val token = StopToken(stopTokenHandle)
+        return try {
+            value = block(resources.asList(), token)
+            AllocWardenStatus.OK.code
+        } catch (t: Throwable) {
+            failure = t
+            when (t) {
+                is AllocWardenException ->
+                    if (t.status != AllocWardenStatus.OK) t.status.code
+                    else AllocWardenStatus.INTERNAL_ERROR.code
+                is OutOfMemoryError -> AllocWardenStatus.OUT_OF_MEMORY.code
+                else -> AllocWardenStatus.INTERNAL_ERROR.code
+            }
+        } finally {
+            token.invalidate()
+        }
+    }
+
+    override fun onComplete(status: Int, acquireStatus: Int, callbackStatus: Int) {
+        try {
+            completion.complete(decodeOutcome(status, acquireStatus, callbackStatus))
+        } catch (t: Throwable) {
+            completion.completeExceptionally(t)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun decodeOutcome(status: Int, acquireStatus: Int, callbackStatus: Int): TaskOutcome<R> =
         when (TaskStatus.fromNative(status)) {
             TaskStatus.COMPLETED -> TaskOutcome.Completed(value as R)
             TaskStatus.CANCELLED -> TaskOutcome.Cancelled
@@ -131,7 +194,7 @@ internal class TaskCallbackAdapter<T : Any, R>(
 
 class ScheduledTask<R> internal constructor(
     private val handle: NativeHandle,
-    private val adapter: TaskCallbackAdapter<*, R>,
+    private val adapter: TaskOutcomeAdapter<R>,
 ) : AutoCloseable {
     companion object {
         const val INFINITE_TIMEOUT_MS: Long = -1L
@@ -242,6 +305,78 @@ class TaskScheduler internal constructor(
         priority: TaskPriority = TaskPriority.NORMAL,
         noinline block: (resource: T, stopToken: StopToken) -> R,
     ): TaskOutcome<R> = execute(resourceId, T::class.java, priority, block)
+
+    fun <R> submitMulti(
+        resourceIds: List<String>,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        block: (resources: List<Any>, stopToken: StopToken) -> R,
+    ): ScheduledTask<R> {
+        require(resourceIds.isNotEmpty()) { "resourceIds must not be empty" }
+        require(resourceIds.all { it.isNotEmpty() }) { "resourceIds must not contain empty IDs" }
+        require(resourceIds.toSet().size == resourceIds.size) {
+            "resourceIds must not contain duplicates"
+        }
+        val adapter = MultiTaskCallbackAdapter(block)
+        val out = LongArray(1)
+        val idsArray = resourceIds.toTypedArray()
+        val status = handle.use { schedulerHandle ->
+            NativeBridge.nativeSchedulerSubmitMulti(
+                schedulerHandle = schedulerHandle,
+                ids = idsArray,
+                priority = priority.nativeValue,
+                taskCallback = adapter,
+                outTaskHandle = out,
+            )
+        }
+        checkStatus(status, "schedulerSubmitMulti(${resourceIds.joinToString()})")
+        val taskHandle = NativeHandle(out[0], "ScheduledTask(${resourceIds.joinToString()})") { raw ->
+            NativeBridge.nativeDestroyTask(raw)
+        }
+        return ScheduledTask(taskHandle, adapter)
+    }
+
+    suspend fun <R> executeMulti(
+        resourceIds: List<String>,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        block: (resources: List<Any>, stopToken: StopToken) -> R,
+    ): TaskOutcome<R> {
+        currentCoroutineContext().ensureActive()
+        val task = submitMulti(resourceIds, priority, block)
+        return try {
+            task.await()
+        } finally {
+            task.close()
+        }
+    }
+
+    suspend fun <A : Any, B : Any, R> executePair(
+        firstResourceId: String,
+        secondResourceId: String,
+        firstType: Class<A>,
+        secondType: Class<B>,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        block: (first: A, second: B, stopToken: StopToken) -> R,
+    ): TaskOutcome<R> =
+        executeMulti(listOf(firstResourceId, secondResourceId), priority) { resources, stop ->
+            val first = firstType.cast(resources[0])
+            val second = secondType.cast(resources[1])
+            block(first, second, stop)
+        }
+
+    suspend inline fun <reified A : Any, reified B : Any, R> executePair(
+        firstResourceId: String,
+        secondResourceId: String,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        noinline block: (first: A, second: B, stopToken: StopToken) -> R,
+    ): TaskOutcome<R> =
+        executePair(
+            firstResourceId = firstResourceId,
+            secondResourceId = secondResourceId,
+            firstType = A::class.java,
+            secondType = B::class.java,
+            priority = priority,
+            block = block,
+        )
 
     fun requestStop() {
         val status = handle.use { schedulerHandle ->

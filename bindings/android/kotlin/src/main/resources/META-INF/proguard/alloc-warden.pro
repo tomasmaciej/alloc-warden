@@ -31,6 +31,15 @@
     void onComplete(int, int, int);
 }
 
+-keep interface io.github.tomasmaciej.allocwarden.NativeMultiTaskCallback {
+    int execute(java.lang.Object[], long);
+    void onComplete(int, int, int);
+}
+-keepclassmembers class * implements io.github.tomasmaciej.allocwarden.NativeMultiTaskCallback {
+    int execute(java.lang.Object[], long);
+    void onComplete(int, int, int);
+}
+
 -keep interface io.github.tomasmaciej.allocwarden.NativeStopCallback {
     void onStop();
 }

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <latch>
 #include <thread>
+#include <vector>
 
 #include "alloc_warden/alloc_warden.h"
 
@@ -130,6 +131,42 @@ void* aging_load(void* context) {
 
 void aging_destroy(void*, void*) {}
 
+struct MultiThreadFixture {
+    int a_val = 11;
+    int b_val = 22;
+    std::atomic<int> completed{0};
+    std::atomic<int> destroyed{0};
+};
+
+void* multi_load_a(void* context) {
+    return &static_cast<MultiThreadFixture*>(context)->a_val;
+}
+void* multi_load_b(void* context) {
+    return &static_cast<MultiThreadFixture*>(context)->b_val;
+}
+void multi_destroy_noop(void*, void*) {}
+
+aw_status multi_check_ab(void*, void* const* resources, size_t count, const aw_stop_token*) {
+    CHECK(count == 2 && *static_cast<int*>(resources[0]) == 11 &&
+          *static_cast<int*>(resources[1]) == 22);
+    return AW_OK;
+}
+
+aw_status multi_check_ba(void*, void* const* resources, size_t count, const aw_stop_token*) {
+    CHECK(count == 2 && *static_cast<int*>(resources[0]) == 22 &&
+          *static_cast<int*>(resources[1]) == 11);
+    return AW_OK;
+}
+
+void multi_thread_complete(void* context, const aw_task_result* res) {
+    CHECK(res != nullptr && res->status == AW_TASK_COMPLETED);
+    static_cast<MultiThreadFixture*>(context)->completed.fetch_add(1);
+}
+
+void multi_thread_ctx_destroy(void* context) {
+    static_cast<MultiThreadFixture*>(context)->destroyed.fetch_add(1);
+}
+
 }  // namespace
 
 int main() {
@@ -238,5 +275,41 @@ int main() {
         aw_task_destroy(high);
         aw_scheduler_destroy(as);
         aw_manager_destroy(am);
+    }
+
+    // Verify concurrent inverted-order multi-resource tasks via aw_scheduler_submit_multi_ex.
+    {
+        MultiThreadFixture mf;
+        aw_manager* mm = nullptr;
+        CHECK(aw_manager_create(100, AW_EVICTION_MANUAL, &mm) == AW_OK);
+        const aw_resource_spec sa{"a", {20, 0, 5}, multi_load_a, multi_destroy_noop, &mf};
+        const aw_resource_spec sb{"b", {20, 0, 5}, multi_load_b, multi_destroy_noop, &mf};
+        CHECK(aw_manager_register(mm, &sa) == AW_OK);
+        CHECK(aw_manager_register(mm, &sb) == AW_OK);
+        aw_scheduler* ms = nullptr;
+        const aw_scheduler_options mopts{2, 64};
+        CHECK(aw_scheduler_create(mm, &mopts, &ms) == AW_OK);
+
+        const char* ab[] = {"a", "b"};
+        const char* ba[] = {"b", "a"};
+        std::vector<aw_task*> tasks;
+        tasks.reserve(32);
+        for (int i = 0; i < 32; ++i) {
+            aw_task* task = nullptr;
+            const auto st = aw_scheduler_submit_multi_ex(
+                ms, (i % 2 == 0) ? ab : ba, 2, AW_PRIORITY_NORMAL,
+                (i % 2 == 0) ? multi_check_ab : multi_check_ba, multi_thread_complete,
+                multi_thread_ctx_destroy, &mf, &task);
+            CHECK(st == AW_OK && task != nullptr);
+            tasks.push_back(task);
+        }
+        for (aw_task* task : tasks) {
+            aw_task_result res{};
+            CHECK(aw_task_wait(task, 5000, &res) == AW_OK && res.status == AW_TASK_COMPLETED);
+            aw_task_destroy(task);
+        }
+        CHECK(mf.completed.load() == 32 && mf.destroyed.load() == 32);
+        aw_scheduler_destroy(ms);
+        aw_manager_destroy(mm);
     }
 }

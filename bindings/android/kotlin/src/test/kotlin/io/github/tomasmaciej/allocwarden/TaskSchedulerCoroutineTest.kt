@@ -608,4 +608,81 @@ class TaskSchedulerCoroutineTest {
             }
         }
     }
+
+    @Test
+    fun multiResourceTasksAcquireDeterministicallyPreserveOrderAndAvoidDeadlocks() = runBlocking {
+        data class LoraAdapter(val name: String)
+
+        val loadOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        AllocWarden.createManager(32L * 1024 * 1024).use { manager ->
+            manager.register(
+                id = "base-llm",
+                estimate = MemoryEstimate(residentBytes = 4L * 1024 * 1024),
+                load = {
+                    loadOrder.add("base-llm")
+                    FakeEngine("base-4b")
+                },
+                destroy = {},
+            )
+            manager.register(
+                id = "lora-pl",
+                estimate = MemoryEstimate(residentBytes = 1L * 1024 * 1024),
+                load = {
+                    loadOrder.add("lora-pl")
+                    LoraAdapter("polish")
+                },
+                destroy = {},
+            )
+
+            manager.createScheduler(SchedulerOptions(maxConcurrentTasks = 4, maxPendingTasks = 64))
+                .use { scheduler ->
+                    assertFailsWith<IllegalArgumentException> {
+                        scheduler.submitMulti(emptyList()) { _, _ -> Unit }
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        scheduler.submitMulti(listOf("base-llm", "")) { _, _ -> Unit }
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        scheduler.submitMulti(listOf("base-llm", "base-llm")) { _, _ -> Unit }
+                    }
+
+                    val pairOutcome = scheduler.executePair<LoraAdapter, FakeEngine, String>(
+                        firstResourceId = "lora-pl",
+                        secondResourceId = "base-llm",
+                        priority = TaskPriority.HIGH,
+                    ) { adapter, engine, stop ->
+                        assertEquals(false, stop.isStopRequested)
+                        "${adapter.name}+${engine.tag}"
+                    }
+                    val completed = assertIs<TaskOutcome.Completed<String>>(pairOutcome)
+                    assertEquals("polish+base-4b", completed.value)
+                    assertEquals(listOf("base-llm", "lora-pl"), loadOrder)
+
+                    val missing = scheduler.executeMulti(listOf("base-llm", "missing")) { _, _ -> "no" }
+                    val unavail = assertIs<TaskOutcome.ResourceUnavailable>(missing)
+                    assertEquals(AllocWardenStatus.UNKNOWN_RESOURCE, unavail.status)
+                    assertEquals(ResourceState.READY, manager.state("base-llm"))
+
+                    val jobs = (1..32).map { i ->
+                        async(Dispatchers.Default) {
+                            val ids = if (i % 2 == 0) {
+                                listOf("base-llm", "lora-pl")
+                            } else {
+                                listOf("lora-pl", "base-llm")
+                            }
+                            scheduler.executeMulti(ids) { res, _ ->
+                                assertEquals(2, res.size)
+                                i
+                            }
+                        }
+                    }
+                    val outcomes = jobs.awaitAll()
+                    outcomes.forEachIndexed { idx, outcome ->
+                        val ok = assertIs<TaskOutcome.Completed<Int>>(outcome)
+                        assertEquals(idx + 1, ok.value)
+                    }
+                }
+        }
+    }
 }

@@ -8,6 +8,7 @@
 #include <limits>
 #include <list>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -91,8 +92,13 @@ struct TaskScheduler::Job {
     enum class Phase { Pending, Running, Finished };
     using Queue = std::list<std::shared_ptr<Job>>;
 
-    std::string resource_id;
+    // Resource IDs in caller order (never mutated after construction so busy_resources views stay
+    // valid while the job is in State::running).
+    std::vector<std::string> resource_ids;
+    // Indices into resource_ids sorted lexicographically by ID for deadlock-free acquisition.
+    std::vector<std::size_t> acquire_order;
     ResourceTask task;
+    MultiResourceTask multi_task;
     TaskCompletionCallback on_complete;
     TaskPriority priority;
     std::promise<TaskResult> promise;
@@ -107,14 +113,24 @@ struct TaskScheduler::Job {
 
     Job(std::string id, ResourceTask callback, TaskCompletionCallback completion,
         TaskPriority task_priority)
-        : resource_id(std::move(id)),
+        : resource_ids{std::move(id)},
+          acquire_order{0},
           task(std::move(callback)),
           on_complete(std::move(completion)),
           priority(task_priority) {}
 
-    // Called exactly once, outside the scheduler lock, after the lease has been released.
+    Job(std::vector<std::string> ids, std::vector<std::size_t> order, MultiResourceTask callback,
+        TaskCompletionCallback completion, TaskPriority task_priority)
+        : resource_ids(std::move(ids)),
+          acquire_order(std::move(order)),
+          multi_task(std::move(callback)),
+          on_complete(std::move(completion)),
+          priority(task_priority) {}
+
+    // Called exactly once, outside the scheduler lock, after all leases have been released.
     void finish(TaskResult result) {
         task = {};
+        multi_task = {};
         auto completion = std::move(on_complete);
         on_complete = {};
         if (completion) {
@@ -147,7 +163,7 @@ struct TaskScheduler::State {
     std::array<Queue, kPriorityCount> pending;
     std::size_t pending_count = 0;
     Queue running;
-    // Views into Job::resource_id strings owned by running jobs (erased before removing from
+    // Views into Job::resource_ids strings owned by running jobs (erased before removing from
     // running).
     std::unordered_set<std::string_view> busy_resources;
     std::uint64_t next_enqueue_seq = 0;
@@ -161,15 +177,24 @@ struct TaskScheduler::State {
         busy_resources.reserve(config.max_concurrent_tasks);
     }
 
-    // Requires mutex. Without aging, checks High -> Normal -> Low in FIFO order, skipping busy
-    // resources in O(1). With aging enabled, inspects the earliest non-busy head of each priority
-    // queue and picks the highest effective priority, breaking ties by oldest enqueue_seq.
+    bool all_resources_free(const Job& job) const noexcept {
+        for (const auto& id : job.resource_ids) {
+            if (busy_resources.contains(id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Requires mutex. Without aging, checks High -> Normal -> Low in FIFO order, skipping jobs
+    // with any busy resource. With aging enabled, inspects the earliest dispatchable head of each
+    // priority queue and picks the highest effective priority, breaking ties by oldest enqueue_seq.
     NextJob next() {
         if (options.aging_interval <= std::chrono::milliseconds::zero()) {
             for (std::size_t p = kPriorityCount; p-- > 0;) {
                 auto& queue = pending[p];
                 for (auto it = queue.begin(); it != queue.end(); ++it) {
-                    if (!busy_resources.contains((*it)->resource_id)) {
+                    if (all_resources_free(**it)) {
                         return {p, it};
                     }
                 }
@@ -184,7 +209,7 @@ struct TaskScheduler::State {
         for (std::size_t p = kPriorityCount; p-- > 0;) {
             auto& queue = pending[p];
             for (auto it = queue.begin(); it != queue.end(); ++it) {
-                if (!busy_resources.contains((*it)->resource_id)) {
+                if (all_resources_free(**it)) {
                     const auto eff =
                         effective_priority(p, (*it)->enqueued_at, now, options.aging_interval);
                     const auto seq = (*it)->enqueue_seq;
@@ -324,6 +349,74 @@ TaskScheduler::TaskHandle TaskScheduler::submit(std::string resource_id, Resourc
     return handle;
 }
 
+TaskScheduler::TaskHandle TaskScheduler::submit(std::vector<std::string> resource_ids,
+                                                MultiResourceTask task, TaskPriority priority) {
+    return submit(std::move(resource_ids), std::move(task), priority, {});
+}
+
+TaskScheduler::TaskHandle TaskScheduler::submit(std::vector<std::string> resource_ids,
+                                                MultiResourceTask task, TaskPriority priority,
+                                                TaskCompletionCallback on_complete) {
+    if (resource_ids.empty() || !task ||
+        (priority != TaskPriority::Low && priority != TaskPriority::Normal &&
+         priority != TaskPriority::High)) {
+        throw std::invalid_argument("Invalid multi-resource task");
+    }
+    for (const auto& id : resource_ids) {
+        if (id.empty()) {
+            throw std::invalid_argument("Resource ID must not be empty");
+        }
+    }
+    std::vector<std::size_t> order(resource_ids.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
+        return resource_ids[lhs] < resource_ids[rhs];
+    });
+    for (std::size_t i = 1; i < order.size(); ++i) {
+        if (resource_ids[order[i - 1]] == resource_ids[order[i]]) {
+            throw std::invalid_argument("Duplicate resource ID in multi-resource task");
+        }
+    }
+
+    auto job = std::make_shared<Job>(std::move(resource_ids), std::move(order), std::move(task),
+                                     std::move(on_complete), priority);
+    TaskHandle handle(state_, job, job->promise.get_future().share());
+    TaskStatus rejected = TaskStatus::Completed;
+    {
+        std::lock_guard lock(state_->mutex);
+        if (state_->closing) {
+            rejected = TaskStatus::Stopped;
+            ++state_->stats.submitted;
+            ++state_->stats.stopped;
+        } else if (state_->pending_count >= state_->options.max_pending_tasks) {
+            rejected = TaskStatus::QueueFull;
+            ++state_->stats.submitted;
+            ++state_->stats.queue_full;
+        } else {
+            auto& queue = state_->pending[priority_index(priority)];
+            const auto enqueued_at = std::chrono::steady_clock::now();
+            queue.push_back(job);
+            job->enqueued_at = enqueued_at;
+            job->enqueue_seq = ++state_->next_enqueue_seq;
+            job->queue_pos = std::prev(queue.end());
+            job->in_queue = true;
+            ++state_->pending_count;
+            ++state_->stats.submitted;
+            state_->stats.pending_peak = std::max(
+                state_->stats.pending_peak, static_cast<std::uint64_t>(state_->pending_count));
+        }
+        if (rejected != TaskStatus::Completed) {
+            job->phase = Job::Phase::Finished;
+        }
+    }
+    if (rejected != TaskStatus::Completed) {
+        job->finish({rejected, AcquireError::None, {}});
+    } else {
+        state_->changed.notify_one();
+    }
+    return handle;
+}
+
 void TaskScheduler::request_stop() {
     State::Queue pending;
     {
@@ -399,8 +492,19 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
                 return;
             }
             job = *next.it;
-            // Perform potentially allocating hash insert before mutating stats or queue state.
-            state->busy_resources.insert(job->resource_id);
+            // Perform potentially allocating hash inserts before mutating stats or queue state.
+            std::size_t inserted = 0;
+            try {
+                for (const auto& id : job->resource_ids) {
+                    state->busy_resources.insert(id);
+                    ++inserted;
+                }
+            } catch (...) {
+                for (std::size_t i = 0; i < inserted; ++i) {
+                    state->busy_resources.erase(job->resource_ids[i]);
+                }
+                throw;
+            }
             const auto wait_ns = elapsed_ns(job->enqueued_at, std::chrono::steady_clock::now());
             if (wait_ns >
                 std::numeric_limits<std::uint64_t>::max() - state->stats.total_queue_wait_ns) {
@@ -425,18 +529,43 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
             };
             // Avoid starting expensive loading when a cancellation is already visible.
             if (!cancellation_requested()) {
-                auto acquired = state->manager->acquire(job->resource_id, token);
-                if (!acquired) {
-                    result = {TaskStatus::ResourceUnavailable, acquired.error, {}};
-                } else if (!cancellation_requested()) {
-                    job->task(*acquired.lease.get(), token);
+                std::vector<ResourceManager::Lease> leases(job->resource_ids.size());
+                bool all_acquired = true;
+                for (const std::size_t idx : job->acquire_order) {
+                    if (cancellation_requested()) {
+                        all_acquired = false;
+                        break;
+                    }
+                    auto acquired = state->manager->acquire(job->resource_ids[idx], token);
+                    if (!acquired) {
+                        if (acquired.error != AcquireError::Cancelled) {
+                            result = {TaskStatus::ResourceUnavailable, acquired.error, {}};
+                        }
+                        all_acquired = false;
+                        break;
+                    }
+                    leases[idx] = std::move(acquired.lease);
                 }
-                // Lease releases before publishing the result, including on exceptions.
+                if (all_acquired && !cancellation_requested()) {
+                    if (job->multi_task) {
+                        std::vector<Resource*> resources;
+                        resources.reserve(leases.size());
+                        for (const auto& lease : leases) {
+                            resources.push_back(lease.get());
+                        }
+                        job->multi_task(resources, token);
+                    } else {
+                        job->task(*leases[0].get(), token);
+                    }
+                }
+                // All leases release before publishing the result, including on exceptions or
+                // partial acquire failures.
             }
         } catch (...) {
             result = {TaskStatus::Failed, AcquireError::None, std::current_exception()};
         }
-        bool has_pending = false;
+        std::size_t remaining_pending = 0;
+        const bool multi_release = job->resource_ids.size() > 1;
         {
             std::lock_guard lock(state->mutex);
             if (job->cancellation_requested) {
@@ -444,15 +573,22 @@ void TaskScheduler::worker(const std::shared_ptr<State>& state) {
             }
             record_terminal_status(state->stats, result.status);
             job->phase = Job::Phase::Finished;
-            state->busy_resources.erase(job->resource_id);
+            for (const auto& id : job->resource_ids) {
+                state->busy_resources.erase(id);
+            }
             if (job->in_queue) {
                 state->running.erase(job->queue_pos);
                 job->in_queue = false;
             }
-            has_pending = state->pending_count > 0;
+            remaining_pending = state->pending_count;
         }
-        if (has_pending) {
-            state->changed.notify_one();
+        if (remaining_pending > 0) {
+            // Releasing multiple resources may unblock several waiting workers simultaneously.
+            if (multi_release && remaining_pending > 1) {
+                state->changed.notify_all();
+            } else {
+                state->changed.notify_one();
+            }
         }
         job->finish(std::move(result));
     }

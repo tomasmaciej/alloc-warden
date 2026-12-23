@@ -787,4 +787,117 @@ final class TaskSchedulerConcurrencyTests: XCTestCase {
         XCTAssertEqual(try await freshHigh.value().get(), 2)
         XCTAssertEqual(executionOrder.snapshot, ["low", "high"])
     }
+
+    func testMultiResourceTasksAcquireDeterministicallyPreserveOrderAndAvoidDeadlocks() async throws {
+        final class LoraAdapter: @unchecked Sendable {
+            let tag: String
+            init(_ tag: String) { self.tag = tag }
+        }
+
+        let loadOrder = LockedArray<String>()
+        let manager = try AllocWarden.createManager(budgetBytes: 32 * 1024 * 1024)
+        defer { manager.close() }
+
+        try manager.register(
+            id: "base-llm",
+            estimate: try MemoryEstimate(residentBytes: 4 * 1024 * 1024),
+            load: {
+                loadOrder.append("base-llm")
+                return FakeEngine("base-4b")
+            },
+            destroy: { _ in }
+        )
+        try manager.register(
+            id: "lora-pl",
+            estimate: try MemoryEstimate(residentBytes: 1 * 1024 * 1024),
+            load: {
+                loadOrder.append("lora-pl")
+                return LoraAdapter("polish")
+            },
+            destroy: { _ in }
+        )
+
+        let scheduler = try manager.createScheduler(
+            options: try SchedulerOptions(maxConcurrentTasks: 4, maxPendingTasks: 64)
+        )
+        defer { scheduler.close() }
+
+        XCTAssertThrowsError(try scheduler.submitMulti(resourceIDs: []) { _, _ in 0 }) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try scheduler.submitMulti(resourceIDs: ["base-llm", ""]) { _, _ in 0 }) {
+            err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try scheduler.submitMulti(resourceIDs: ["base-llm", "base-llm"]) { _, _ in 0 }
+        ) { err in
+            if case .invalidArgument = err as? AllocWardenError {} else {
+                XCTFail("Expected .invalidArgument, got \(err)")
+            }
+        }
+
+        let pairOutcome: TaskOutcome<String> = try await scheduler.executePair(
+            firstResourceID: "lora-pl",
+            secondResourceID: "base-llm",
+            as: LoraAdapter.self,
+            and: FakeEngine.self,
+            priority: .high
+        ) { adapter, engine, stop in
+            XCTAssertFalse(try stop.isStopRequested)
+            return "\(adapter.tag)+\(engine.label)"
+        }
+        XCTAssertEqual(try pairOutcome.get(), "polish+base-4b")
+        XCTAssertEqual(loadOrder.snapshot, ["base-llm", "lora-pl"])
+
+        let mismatch: TaskOutcome<String> = try await scheduler.executePair(
+            firstResourceID: "base-llm",
+            secondResourceID: "lora-pl",
+            as: String.self,
+            and: LoraAdapter.self
+        ) { _, _, _ in "nope" }
+        if case let .failed(_, cause) = mismatch {
+            guard case .typeMismatch = cause as? AllocWardenError else {
+                XCTFail("Expected .typeMismatch cause, got \(String(describing: cause))")
+                return
+            }
+        } else {
+            XCTFail("Expected .failed, got \(mismatch)")
+        }
+
+        let missing: TaskOutcome<Int> = try await scheduler.executeMulti(
+            resourceIDs: ["base-llm", "missing"]
+        ) { _, _ in 0 }
+        if case let .resourceUnavailable(status) = missing {
+            XCTAssertEqual(status, .unknownResource)
+        } else {
+            XCTFail("Expected .resourceUnavailable(.unknownResource), got \(missing)")
+        }
+        XCTAssertEqual(try manager.state(id: "base-llm"), .ready)
+
+        let results = try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 1...32 {
+                group.addTask {
+                    let ids = (i % 2 == 0) ? ["base-llm", "lora-pl"] : ["lora-pl", "base-llm"]
+                    let outcome: TaskOutcome<Int> = try await scheduler.executeMulti(
+                        resourceIDs: ids
+                    ) { resources, _ in
+                        XCTAssertEqual(resources.count, 2)
+                        return i
+                    }
+                    return try outcome.get()
+                }
+            }
+            var sum = 0
+            for try await v in group {
+                sum += v
+            }
+            return sum
+        }
+        XCTAssertEqual(results, 32 * 33 / 2)
+    }
 }

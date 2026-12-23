@@ -604,6 +604,96 @@ static void scheduler_aging(void) {
     CHECK(f.calls == 2 && f.loads == 1 && f.destroys == 1);
 }
 
+typedef struct multi_ctx {
+    void* expected[2];
+    unsigned executed;
+    unsigned completed;
+    unsigned destroyed;
+    aw_task_result last_result;
+} multi_ctx;
+static aw_status multi_work(void* context, void* const* resources, size_t count,
+                            const aw_stop_token* stop) {
+    multi_ctx* ctx = context;
+    uint32_t requested = 1;
+    CHECK(resources != NULL && count == 2);
+    CHECK(resources[0] == ctx->expected[0] && resources[1] == ctx->expected[1]);
+    CHECK(aw_stop_requested(stop, &requested) == AW_OK && requested == 0);
+    ++ctx->executed;
+    return AW_OK;
+}
+static void multi_complete(void* context, const aw_task_result* result) {
+    multi_ctx* ctx = context;
+    CHECK(ctx->destroyed == 0 && result != NULL);
+    ctx->last_result = *result;
+    ++ctx->completed;
+}
+static void multi_destroy(void* context) {
+    multi_ctx* ctx = context;
+    ++ctx->destroyed;
+}
+static void submit_multi_ex(void) {
+    fixture fa = {0}, fb = {0};
+    aw_manager* m = NULL;
+    CHECK(aw_manager_create(200, AW_EVICTION_LRU, &m) == AW_OK);
+    aw_resource_spec sa = {"alpha", {30, 10, 5}, load, destroy, &fa};
+    aw_resource_spec sb = {"beta", {30, 10, 5}, load, destroy, &fb};
+    CHECK(aw_manager_register(m, &sa) == AW_OK);
+    CHECK(aw_manager_register(m, &sb) == AW_OK);
+    aw_scheduler* s = make_scheduler(m);
+
+    /* Invalid calls must never invoke on_complete or context_destroy. */
+    multi_ctx bad = {{&fb, &fa}, 0, 0, 0, {0}};
+    aw_task* t = NULL;
+    const char* dup_ids[] = {"alpha", "alpha"};
+    const char* empty_elem[] = {"alpha", ""};
+    const char* valid_ids[] = {"beta", "alpha"};
+    CHECK(aw_scheduler_submit_multi_ex(s, NULL, 1, AW_PRIORITY_NORMAL, multi_work, multi_complete,
+                                       multi_destroy, &bad, &t) == AW_INVALID_ARGUMENT &&
+          !t);
+    CHECK(aw_scheduler_submit_multi_ex(s, valid_ids, 0, AW_PRIORITY_NORMAL, multi_work,
+                                       multi_complete, multi_destroy, &bad,
+                                       &t) == AW_INVALID_ARGUMENT &&
+          !t);
+    CHECK(aw_scheduler_submit_multi_ex(s, empty_elem, 2, AW_PRIORITY_NORMAL, multi_work,
+                                       multi_complete, multi_destroy, &bad,
+                                       &t) == AW_INVALID_ARGUMENT &&
+          !t);
+    CHECK(aw_scheduler_submit_multi_ex(s, dup_ids, 2, AW_PRIORITY_NORMAL, multi_work,
+                                       multi_complete, multi_destroy, &bad,
+                                       &t) == AW_INVALID_ARGUMENT &&
+          !t);
+    CHECK(aw_scheduler_submit_multi_ex(s, valid_ids, 2, 99, multi_work, multi_complete,
+                                       multi_destroy, &bad, &t) == AW_INVALID_ARGUMENT &&
+          !t);
+    CHECK(bad.executed == 0 && bad.completed == 0 && bad.destroyed == 0);
+
+    /* Valid submission with ("beta", "alpha") delivers handles in caller order [fb, fa]. */
+    multi_ctx ok = {{&fb, &fa}, 0, 0, 0, {0}};
+    CHECK(aw_scheduler_submit_multi_ex(s, valid_ids, 2, AW_PRIORITY_HIGH, multi_work,
+                                       multi_complete, multi_destroy, &ok, &t) == AW_OK &&
+          t != NULL);
+    aw_task_result res = wait_result(t);
+    CHECK(res.status == AW_TASK_COMPLETED && ok.executed == 1 && ok.completed == 1 &&
+          ok.destroyed == 1 && ok.last_result.status == AW_TASK_COMPLETED);
+    aw_task_destroy(t);
+
+    /* Partial failure releases acquired resource back to Ready. */
+    const char* missing_ids[] = {"alpha", "missing"};
+    multi_ctx miss = {{&fa, NULL}, 0, 0, 0, {0}};
+    CHECK(aw_scheduler_submit_multi_ex(s, missing_ids, 2, AW_PRIORITY_NORMAL, multi_work,
+                                       multi_complete, multi_destroy, &miss, &t) == AW_OK);
+    res = wait_result(t);
+    CHECK(res.status == AW_TASK_RESOURCE_UNAVAILABLE && res.acquire_status == AW_UNKNOWN_RESOURCE &&
+          miss.executed == 0 && miss.completed == 1 && miss.destroyed == 1);
+    aw_task_destroy(t);
+    aw_resource_state st = AW_RESOURCE_UNLOADED;
+    CHECK(aw_manager_get_state(m, "alpha", &st) == AW_OK && st == AW_RESOURCE_READY);
+
+    aw_scheduler_destroy(s);
+    aw_manager_destroy(m);
+    CHECK(fa.loads == 1 && fa.destroys == 1 && fb.loads == 1 && fb.destroys == 1);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const char* name = argv[1];
@@ -635,6 +725,8 @@ int main(int argc, char** argv) {
         pressure_controller();
     else if (!strcmp(name, "scheduler_aging"))
         scheduler_aging();
+    else if (!strcmp(name, "submit_multi_ex"))
+        submit_multi_ex();
     else
         CHECK(0);
     return 0;

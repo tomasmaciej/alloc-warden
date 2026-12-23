@@ -266,6 +266,14 @@ internal class AnyTaskContextBox: @unchecked Sendable {
         Int32(AW_INTERNAL_ERROR)
     }
 
+    func executeMultiErased(
+        resources: UnsafePointer<UnsafeMutableRawPointer?>?,
+        count: Int,
+        stopToken: OpaquePointer?
+    ) -> aw_status {
+        Int32(AW_INTERNAL_ERROR)
+    }
+
     func completeErased(result: aw_task_result?) {}
 }
 
@@ -387,6 +395,124 @@ private final class TypedTaskContextBox<T: Sendable, R: Sendable>: AnyTaskContex
     }
 }
 
+private final class MultiTaskContextBox<R: Sendable>: AnyTaskContextBox, @unchecked Sendable {
+    let completionState = TaskCompletionState<R>()
+    private let stateLock = NSLock()
+    private var block: (@Sendable ([any Sendable], StopToken) throws -> R)?
+    private var resultValue: R?
+    private var failureError: (any Error)?
+
+    init(block: @escaping @Sendable ([any Sendable], StopToken) throws -> R) {
+        self.block = block
+    }
+
+    override func executeMultiErased(
+        resources: UnsafePointer<UnsafeMutableRawPointer?>?,
+        count: Int,
+        stopToken: OpaquePointer?
+    ) -> aw_status {
+        stateLock.lock()
+        let currentBlock = block
+        block = nil
+        stateLock.unlock()
+
+        guard let currentBlock, let resources, count > 0, let stopToken else {
+            return Int32(AW_INTERNAL_ERROR)
+        }
+        let token = StopToken(rawHandle: stopToken)
+        defer { token.invalidate() }
+
+        var values: [any Sendable] = []
+        values.reserveCapacity(count)
+        for i in 0..<count {
+            guard let ptr = resources[i] else {
+                return Int32(AW_INTERNAL_ERROR)
+            }
+            let erased = Unmanaged<AnyResourceValueBox>.fromOpaque(ptr).takeUnretainedValue()
+            guard let unwrapped = erased.erasedValue else {
+                return Int32(AW_INTERNAL_ERROR)
+            }
+            values.append(unwrapped)
+        }
+
+        do {
+            let value = try currentBlock(values, token)
+            stateLock.lock()
+            resultValue = value
+            stateLock.unlock()
+            return Int32(AW_OK)
+        } catch {
+            stateLock.lock()
+            failureError = error
+            stateLock.unlock()
+            if let awErr = error as? AllocWardenError,
+               case let .status(status, _) = awErr,
+               status != .ok
+            {
+                return status.rawValue
+            }
+            return Int32(AW_INTERNAL_ERROR)
+        }
+    }
+
+    override func completeErased(result: aw_task_result?) {
+        stateLock.lock()
+        block = nil
+        stateLock.unlock()
+
+        guard let result else {
+            completionState.complete(
+                .failed(
+                    status: .internalError,
+                    cause: AllocWardenError.status(.internalError, operation: "multiTaskComplete")
+                )
+            )
+            return
+        }
+        completionState.complete(decodeOutcome(result))
+    }
+
+    func decodeOutcome(_ result: aw_task_result) -> TaskOutcome<R> {
+        let taskStatus: TaskStatus
+        do {
+            taskStatus = try TaskStatus.fromNative(result.status)
+        } catch {
+            return .failed(status: .internalError, cause: error)
+        }
+
+        switch taskStatus {
+        case .completed:
+            stateLock.lock()
+            let val = resultValue
+            stateLock.unlock()
+            if let val {
+                return .completed(val)
+            }
+            return .failed(
+                status: .internalError,
+                cause: AllocWardenError.status(.internalError, operation: "decodeMultiTaskResult")
+            )
+        case .cancelled:
+            return .cancelled
+        case .resourceUnavailable:
+            return .resourceUnavailable(AllocWardenStatus.fromCode(result.acquire_status))
+        case .failed:
+            stateLock.lock()
+            let err = failureError
+            stateLock.unlock()
+            let cbStatus = AllocWardenStatus.fromCode(result.callback_status)
+            return .failed(
+                status: cbStatus == .ok ? .internalError : cbStatus,
+                cause: err
+            )
+        case .queueFull:
+            return .queueFull
+        case .stopped:
+            return .stopped
+        }
+    }
+}
+
 private func cTaskExecute(
     _ context: UnsafeMutableRawPointer?,
     _ resource: UnsafeMutableRawPointer?,
@@ -397,6 +523,19 @@ private func cTaskExecute(
     }
     let box = Unmanaged<AnyTaskContextBox>.fromOpaque(context).takeUnretainedValue()
     return box.executeErased(resource: resource, stopToken: stop)
+}
+
+private func cMultiTaskExecute(
+    _ context: UnsafeMutableRawPointer?,
+    _ resources: UnsafePointer<UnsafeMutableRawPointer?>?,
+    _ resourceCount: Int,
+    _ stop: OpaquePointer?
+) -> aw_status {
+    guard let context else {
+        return Int32(AW_INTERNAL_ERROR)
+    }
+    let box = Unmanaged<AnyTaskContextBox>.fromOpaque(context).takeUnretainedValue()
+    return box.executeMultiErased(resources: resources, count: resourceCount, stopToken: stop)
 }
 
 private func cTaskComplete(
@@ -595,6 +734,137 @@ public final class TaskScheduler: @unchecked Sendable {
             throw CancellationError()
         }
         return outcome
+    }
+
+    /// Submits a multi-resource task that atomically acquires all unique `resourceIDs` in
+    /// deterministic sorted order (preventing deadlocks) and delivers them in caller order.
+    public func submitMulti<R: Sendable>(
+        resourceIDs: [String],
+        priority: TaskPriority = .normal,
+        _ block: @escaping @Sendable ([any Sendable], StopToken) throws -> R
+    ) throws -> ScheduledTask<R> {
+        guard !resourceIDs.isEmpty else {
+            throw AllocWardenError.invalidArgument("resourceIDs must not be empty")
+        }
+        var seen = Set<[UInt8]>()
+        seen.reserveCapacity(resourceIDs.count)
+        for id in resourceIDs {
+            try validateResourceID(id)
+            let bytes = Array(id.utf8)
+            if !seen.insert(bytes).inserted {
+                throw AllocWardenError.invalidArgument("resourceIDs must not contain duplicates")
+            }
+        }
+
+        let multiBox = MultiTaskContextBox<R>(block: block)
+        let erasedBox: AnyTaskContextBox = multiBox
+        let rawCtx = Unmanaged.passRetained(erasedBox).toOpaque()
+        var rawTask: OpaquePointer?
+
+        var utf8Buffer: [CChar] = []
+        var offsets: [Int] = []
+        offsets.reserveCapacity(resourceIDs.count)
+        for id in resourceIDs {
+            offsets.append(utf8Buffer.count)
+            utf8Buffer.append(contentsOf: id.utf8.map { CChar(bitPattern: $0) })
+            utf8Buffer.append(0)
+        }
+
+        let status: aw_status
+        do {
+            status = try utf8Buffer.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else {
+                    throw AllocWardenError.invalidArgument("resourceIDs must not be empty")
+                }
+                let ptrs: [UnsafePointer<CChar>?] = offsets.map { base.advanced(by: $0) }
+                return try ptrs.withUnsafeBufferPointer { ptrBuf in
+                    try handle.use { schedulerPtr in
+                        aw_scheduler_submit_multi_ex(
+                            schedulerPtr,
+                            ptrBuf.baseAddress,
+                            ptrBuf.count,
+                            priority.rawValue,
+                            cMultiTaskExecute,
+                            cTaskComplete,
+                            cTaskContextDestroy,
+                            rawCtx,
+                            &rawTask
+                        )
+                    }
+                }
+            }
+        } catch {
+            Unmanaged<AnyTaskContextBox>.fromOpaque(rawCtx).release()
+            throw error
+        }
+
+        if status != Int32(AW_OK) {
+            Unmanaged<AnyTaskContextBox>.fromOpaque(rawCtx).release()
+            try checkStatus(status, operation: "submitMulti(\(resourceIDs.joined(separator: ",")))")
+        }
+
+        guard let taskPtr = rawTask else {
+            throw AllocWardenError.status(.internalError, operation: "submitMulti")
+        }
+
+        let sharedRetention = retention
+        let taskHandle = NativeHandle(
+            rawHandle: taskPtr,
+            name: "ScheduledTask(\(resourceIDs.joined(separator: ",")))"
+        ) { raw in
+            aw_task_destroy(raw)
+            withExtendedLifetime(sharedRetention) {}
+        }
+        return ScheduledTask(
+            handle: taskHandle,
+            completionState: multiBox.completionState,
+            decodeFn: { result in multiBox.decodeOutcome(result) }
+        )
+    }
+
+    /// Submits a multi-resource task, suspends until completion without blocking cooperative
+    /// threads, and closes the task handle.
+    public func executeMulti<R: Sendable>(
+        resourceIDs: [String],
+        priority: TaskPriority = .normal,
+        _ block: @escaping @Sendable ([any Sendable], StopToken) throws -> R
+    ) async throws -> TaskOutcome<R> {
+        try Task.checkCancellation()
+        let task = try submitMulti(resourceIDs: resourceIDs, priority: priority, block)
+        defer { task.close() }
+        let outcome = await task.value()
+        if Task.isCancelled, case .cancelled = outcome {
+            throw CancellationError()
+        }
+        return outcome
+    }
+
+    /// Type-safe convenience wrapper for executing a task requiring two distinct resources
+    /// (for example, base weights + LoRA adapter or encoder + decoder).
+    public func executePair<A: Sendable, B: Sendable, R: Sendable>(
+        firstResourceID: String,
+        secondResourceID: String,
+        as firstType: A.Type = A.self,
+        and secondType: B.Type = B.self,
+        priority: TaskPriority = .normal,
+        _ block: @escaping @Sendable (A, B, StopToken) throws -> R
+    ) async throws -> TaskOutcome<R> {
+        try await executeMulti(resourceIDs: [firstResourceID, secondResourceID], priority: priority) {
+            resources, stop in
+            guard let first = resources[0] as? A else {
+                throw AllocWardenError.typeMismatch(
+                    expected: String(describing: A.self),
+                    actual: String(describing: type(of: resources[0]))
+                )
+            }
+            guard let second = resources[1] as? B else {
+                throw AllocWardenError.typeMismatch(
+                    expected: String(describing: B.self),
+                    actual: String(describing: type(of: resources[1]))
+                )
+            }
+            return try block(first, second, stop)
+        }
     }
 
     /// Stops admission, cancels pending tasks, and signals stop tokens on running tasks.

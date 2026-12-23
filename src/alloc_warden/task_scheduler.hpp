@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -56,6 +57,10 @@ struct TaskSchedulerStats {
 // start unjoined work using it. Cancellation is cooperative; the lease is held until return.
 using ResourceTask = std::function<void(Resource&, std::stop_token)>;
 
+// Multi-resource task variant. The borrowed span contains non-null Resource pointers in the
+// exact caller-specified resource_ids order. All leases are held until the callback returns.
+using MultiResourceTask = std::function<void(std::span<Resource* const>, std::stop_token)>;
+
 // Invoked exactly once for every submitted task (including immediate QueueFull/Stopped
 // rejections, where it runs synchronously on the submitting thread), outside the scheduler lock
 // and after releasing the resource lease, right before the task future becomes ready.
@@ -102,6 +107,13 @@ class TaskScheduler final {
     [[nodiscard]] TaskHandle submit(std::string resource_id, ResourceTask task,
                                     TaskPriority priority = TaskPriority::Normal);
     [[nodiscard]] TaskHandle submit(std::string resource_id, ResourceTask task,
+                                    TaskPriority priority, TaskCompletionCallback on_complete);
+    // Atomically reserves and acquires all unique resource_ids in deterministic sorted order
+    // (guaranteeing deadlock freedom), then invokes task with resources in caller-specified order.
+    // Rejects empty lists, empty IDs, duplicate IDs, null callbacks, and invalid priorities.
+    [[nodiscard]] TaskHandle submit(std::vector<std::string> resource_ids, MultiResourceTask task,
+                                    TaskPriority priority = TaskPriority::Normal);
+    [[nodiscard]] TaskHandle submit(std::vector<std::string> resource_ids, MultiResourceTask task,
                                     TaskPriority priority, TaskCompletionCallback on_complete);
     // Stops admission, cancels pending tasks and requests cancellation of running tasks.
     // Does not join workers; stop callbacks and queued capture destruction may run synchronously.
